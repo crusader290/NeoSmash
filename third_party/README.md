@@ -3,8 +3,9 @@
 The two codec libraries the game needs are built from these sources during the game build
 (`tools/codec_libs.py`, called from `tools/cc.py` when the program is linked), so music and
 movies work without anything to download or set up. Their license texts are here too
-([notices](../NOTICE.md)). Nothing is modified; every file is a verbatim copy from the upstream
-release named below, and the selection can be checked against that release's archive.
+([notices](../NOTICE.md)). Every file is a verbatim copy from the upstream release named below,
+except for the one line listed under [Local changes](#local-changes), and the selection can be
+checked against that release's archive.
 
 | Library | Version | Upstream archive | SHA-256 of the archive |
 | :--- | :--- | :--- | :--- |
@@ -24,7 +25,9 @@ tests, docs and build system.
 `codec_libs.py` compiles them with the defines opus's build system would set for this
 configuration: `OPUS_BUILD`, `USE_ALLOCA`, `HAVE_LRINT`, `HAVE_LRINTF`, `PACKAGE_VERSION`, and
 `OPUS_X86_MAY_HAVE_*` with `OPUS_X86_PRESUME_*` for SSE, SSE2, SSE4.1 and AVX2 (the whole program
-is built for AVX2, so there is nothing to detect at run time).
+is built for AVX2, so there is nothing to detect at run time). For the build for older processors
+(`x86-64-v2`, `tools/isa.py`) the AVX2 pair is left out, and with it the AVX2 files
+(`silk/x86/NSQ_del_dec_avx2.c`, `silk/float/x86/inner_product_FLP_avx2.c`, `celt/x86/pitch_avx.c`).
 
 ## libvpx/
 
@@ -56,10 +59,55 @@ configure run is needed:
   `vpx_scale/vpx_scale_rtcd.pl`).
 - `vpx_version.h`: `build/make/version.sh <source dir> vpx_version.h`.
 
+`config-arm64/` is the same for the macOS build (arm64, plain C): see its `README.md`. On arm64,
+`tools/codec_libs.py` (`build_static`) compiles opus without the `x86` folders and the
+`OPUS_X86_*` defines, and libvpx with `config-arm64/` in place of `config/`.
+
+## vulkan-headers/
+
+Not a library: the Khronos Group's C headers for Vulkan, for the Vulkan back end in development
+(`runtime/gpu_vulkan.c`; docs/TECHNICAL.md, "A second back end: Vulkan"). `tools/cc.py` adds
+`SSBU_HAVE_VULKAN` and this `include/` folder to the runtime's flags when they are here. Nothing is
+linked: the program loads the system's Vulkan loader (`vulkan-1.dll`) at run time.
+
+Taken from https://github.com/KhronosGroup/Vulkan-Headers, tag `v1.4.365` (commit
+`c46850864f4661461b0f6cb9922c058ffea4915e`), byte for byte as git has them: `include/vulkan/`'s
+`vulkan.h`, `vulkan_core.h`, `vk_platform.h` and `vulkan_win32.h` (the C API and Windows' window
+surfaces; not the C++ headers or the other systems' surfaces), `include/vk_video/` (which
+`vulkan_core.h` includes), `LICENSE.md` and `LICENSES/` (Apache-2.0 OR MIT). `SHA256SUMS` lists every
+file's SHA-256; `tests/test_renderer_option.py` checks them. To update: take the same files from a
+newer tag and write `SHA256SUMS` again (`sha256sum` of each file, in that format).
+
+## fonts_open/
+
+Not a library: open fonts used in place of a firmware font that isn't there, taken unmodified
+(only renamed) from the suyu repository. [Its README](fonts_open/README.md) says which runtime
+reads them, and lists each file's source, checksum and licence.
+
+## Local changes
+
+- `opus/silk/x86/NSQ_del_dec_avx2.c`: `#ifdef _MSC_VER` became
+  `#if defined(_MSC_VER) && !defined(__clang__)`. Under that test the file defines its own
+  `__builtin_sadd_overflow` and `__builtin_ctz` for Microsoft's compiler, which lacks them.
+  clang-cl also defines `_MSC_VER` but has both built in, and older clang-cl versions refuse a
+  definition of a built-in function ("definition of builtin function '__builtin_ctz'"), so the
+  build stopped there for players whose Visual Studio came with one. Upstream opus still has
+  `#ifdef _MSC_VER` (checked against its main branch, October 2026). When you update opus,
+  apply this change again unless upstream has made it.
+
 ## Updating a library
 
 Take the new release's archive, repeat the selection above (the file lists come from the
-makefiles; the header set from `clang-cl /showIncludes` over the selected sources), regenerate
-`libvpx/config/`, replace the folder, update the table above and the versions in
-`tools/codec_libs.py` (`PACKAGE_VERSION`) and `NOTICE.md`, then build: `python tools/codec_libs.py
---force` compiles both in a few seconds, and `tests/test_codec_libs.py` checks the layout.
+makefiles; the header set from `clang-cl /showIncludes` over the selected sources), redo the
+[local changes](#local-changes) the new release still needs, regenerate
+`libvpx/config/` and `libvpx/config-arm64/` (its `README.md` says how), replace the folder, update
+the table above and the versions in `tools/codec_libs.py` (`PACKAGE_VERSION`) and `NOTICE.md`, then
+build: `python tools/codec_libs.py --force` compiles both in a few seconds, and
+`tests/test_codec_libs.py` checks the layout.
+
+
+## Optional yuzu room client
+
+third_party/enet/include contains the public headers from ENet v1.3.18 (Lee Salzman), with its MIT LICENSE in third_party/enet/LICENSE. The optional Windows client dynamically loads the matching ENet DLL and Zstd; native OpenSmash networking does not require those DLLs.
+
+Run tools/yuzu_client_deps.py to download checksummed upstream source archives and build the optional DLLs under build/yuzu. Pinned sources and hashes are in that script; dependency license files are copied beside the DLLs. Only the client is exposed by OpenSmash. See docs/YUZU_CLIENT.md.

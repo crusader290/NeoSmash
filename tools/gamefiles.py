@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """What a folder of game files holds, for the build and the installer: the game's NCAs - which
-one is the program, the base, the update, the DLC - and the version.
+one is the program, the base, the update, the DLC - and the version; and whether that is the
+version OpenSmash needs, 13.0.5 (tools/game_version.py scan_problem).
 
 Usage:
   gamefiles.py <folder> --keys <dir> [--json]
@@ -27,6 +28,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import game_version  # noqa: E402
 from nca import Nca, nsp_ncas, pfs0_entries, romfs_entries  # noqa: E402
 
 APP_ID = 0x01006A800016E000   # Super Smash Bros. Ultimate
@@ -57,10 +59,12 @@ def version_string(version):
 
 
 # ---- the folder's files -------------------------------------------------------------------------
-def list_ncas(folder, depth=1):
+def list_ncas(folder, depth=1, convert_nsz=True):
     """[(path, name)] of the NCAs in a folder and `depth` levels of subfolders: <name>.nca as a
     file, or a folder <name>.nca holding the file as 00 (Ryujinx); .nsp and .xci packages
-    likewise, as (path, name) in the second list."""
+    likewise, as (path, name) in the second list. An .nsz is listed through its plain copy
+    (tools/nsz.py: minutes, made once), or with convert_nsz False as itself, read in place by
+    scan (its NCZ entries' headers only)."""
     ncas, nsps = [], []
 
     def visit(d, level):
@@ -78,6 +82,12 @@ def list_ncas(folder, depth=1):
                     ncas.append((os.path.join(p, "00"), n))
             elif low.endswith((".nsp", ".xci")) and os.path.isfile(p):
                 nsps.append((p, n))
+            elif low.endswith(".nsz") and os.path.isfile(p):   # (read through its plain copy in dump/nsz: tools/nsz.py)
+                if convert_nsz:
+                    import nsz
+                    nsps.append((nsz.plain_nsp(p), n))
+                else:
+                    nsps.append((p, n))
             elif os.path.isdir(p) and level < depth:
                 visit(p, level + 1)
 
@@ -123,13 +133,26 @@ def describe_nca(nca, path, name, container=None):
     rec = {"path": path, "name": name, "container": container, "type": CONTENT_TYPES.get(nca.content_type, str(nca.content_type)),
            "title_id": f"{nca.title_id:016X}", "app": f"{app_of(nca.title_id):016X}", "kind": kind_of(nca.title_id),
            "content_id": name[:32].lower() if len(name) >= 36 and name[32:].lower() in (".nca", ".cnmt.nca") else None,
-           "size": nca.size, "version": None, "display_version": None, "game": None, "romfs": None}
+           "size": nca.size, "version": None, "display_version": None, "game": None, "romfs": None, "data_version": None}
     if nca.content_type == 0:
         sec = nca.section(0)
         rec["romfs"] = None if sec is None else "plain" if nca.plaintext else ROMFS_STATES.get(sec.enc_type, "encrypted")
         if rec["romfs"] == "patch":   # (an update's program carries the game's own title id: its data says what it is)
             rec["kind"] = "update"
     return rec
+
+
+def data_arc_version(sec):
+    """The game version of data.arc in a program's RomFS section, as the game shows it (13.0.5);
+    "" for an early release's, whose table has no version (tools/arc.py data_version); None when
+    it can't be told."""
+    try:
+        from arc import data_arc_offset, data_version
+        base = data_arc_offset(sec)
+        v = data_version(lambda off, size: sec.read(base + off, size))
+        return "" if v is None else game_version.version_text(v)
+    except (SystemExit, ImportError, NotImplementedError, OSError, ValueError, struct.error):
+        return None
 
 
 META_KINDS = {0x80: "base", 0x81: "update", 0x82: "dlc"}   # a .cnmt's content meta type
@@ -165,10 +188,35 @@ def apply_metadata(contents, metas):
     return contents
 
 
-def scan(folder, keys, depth=1):
-    """{"contents": [records], "unread": ["name: why"]} for the folder's NCAs and packages."""
+def nsz_ncas(path, keys):
+    """[(name, Nca)] of an .nsz read in place: its plain NCAs (the .cnmt.nca), and its compressed
+    .ncz ones, whose first 0x4000 bytes are the NCA's own header (title id, type, sections) while
+    the body is compressed: only the header is read from those (Nca.ncz True)."""
+    from nca import Nca, nsp_title_keys, pfs0_files
+    tks = nsp_title_keys(path)
+    out, first_error = [], None
+    for name, off, _size in pfs0_files(path):
+        low = name.lower()
+        if not low.endswith((".nca", ".ncz")):
+            continue
+        try:
+            nca = Nca(path, keys, off, tks)
+        except SystemExit as e:
+            first_error = first_error or f"{name}: {e}"
+            continue
+        nca.ncz = low.endswith(".ncz")
+        out.append((name[:-4] + ".nca" if nca.ncz else name, nca))
+    if not out and first_error:
+        raise SystemExit(f"{path}: no readable NCA - {first_error}")
+    return out
+
+
+def scan(folder, keys, depth=2, convert_nsz=True):   # (two levels: Game\Updates\x.nsp, an emulator's per-title folders)
+    """{"contents": [records], "unread": ["name: why"]} for the folder's NCAs and packages. With
+    convert_nsz False an .nsz is not made plain (a quick look: the installers' check), so its
+    program's data.arc version and its control data's names are not read."""
     contents, unread = [], []
-    ncas, nsps = list_ncas(folder, depth)
+    ncas, nsps = list_ncas(folder, depth, convert_nsz)
     opened = []
     for path, name in ncas:
         try:
@@ -179,7 +227,7 @@ def scan(folder, keys, depth=1):
         opened.append((nca, path, name, None))
     for path, name in nsps:
         try:
-            for inner, nca in nsp_ncas(path, keys):
+            for inner, nca in (nsz_ncas(path, keys) if path.lower().endswith(".nsz") else nsp_ncas(path, keys)):
                 opened.append((nca, path, inner, name))
         except (SystemExit, OSError, ValueError, struct.error) as e:
             unread.append(f"{name}: {e}")
@@ -187,6 +235,9 @@ def scan(folder, keys, depth=1):
     for nca, path, name, container in opened:
         try:
             rec = describe_nca(nca, path, name, container)
+            compressed = getattr(nca, "ncz", False)   # (an .nsz's body read in place: compressed, header only)
+            if rec["romfs"] in ("plain", "encrypted") and int(rec["app"], 16) == APP_ID and not compressed:
+                rec["data_version"] = data_arc_version(nca.section(0))
             if nca.content_type == 1:
                 info = cnmt_info(nca)
                 if info:
@@ -194,7 +245,7 @@ def scan(folder, keys, depth=1):
                     rec["version"] = version
                     rec["kind"] = META_KINDS.get(mtype, rec["kind"])
                     metas.append((title, version, mtype, ids))
-            elif nca.content_type == 2:
+            elif nca.content_type == 2 and not compressed:
                 info = nacp_info(nca)
                 if info:
                     rec["game"], rec["display_version"] = info
@@ -211,8 +262,9 @@ def scan(folder, keys, depth=1):
 def pick_program(contents, app=APP_ID):
     """The program record to build from, among a scan's contents: a Program NCA, as a file of its
     own or inside a package (.nsp); of the game's (`app`) when the folder holds several games';
-    the update's rather than the base's; of several updates, the newest the metadata knows; of
-    the same program twice, the file of its own; else the choice must be made by hand."""
+    the update's rather than the base's - but a base with 13.0.5 merged in rather than updates the
+    metadata says are other versions; of several updates, 13.0.5's, else the newest the metadata
+    knows; of the same program twice, the file of its own; else the choice must be made by hand."""
     programs = [c for c in contents if c["type"] == "program"]
     if not programs:
         raise Error("there is no Program NCA among them")
@@ -223,9 +275,19 @@ def pick_program(contents, app=APP_ID):
         raise Error("they are the programs of several games (" + ", ".join(sorted({c["app"] for c in programs}))
                     + "), none of them Super Smash Bros. Ultimate's")
     updates = [c for c in programs if c["kind"] == "update"]
+    merged = [c for c in programs if c["kind"] == "base" and c.get("data_version") == game_version.REQUIRED]
+    # (what each update is, by its title version or, without one, its control data's display version: a 13.0.4 update
+    # beside the 13.0.5 one - in a subfolder, or a package whose metadata lost its title version - used to leave two
+    # candidates, or 13.0.4 alone in front, and the build stopped on the wrong one: F17684EE)
+    said = {id(c): game_version.program_version(c) for c in updates}
+    if updates and merged and all(said[id(c)] not in (None, game_version.REQUIRED) for c in updates):
+        updates, programs = [], merged   # (a leftover older update next to a 13.0.5 dump)
     if updates:
         programs = updates
-        if len(updates) > 1 and all(c["version"] is not None for c in updates):
+        wanted = [c for c in updates if said[id(c)] == game_version.REQUIRED]
+        if len(updates) > 1 and wanted:
+            programs = wanted
+        elif len(updates) > 1 and all(c["version"] is not None for c in updates):
             newest = max(c["version"] for c in updates)
             programs = [c for c in updates if c["version"] == newest]
     if len(programs) > 1:   # the same program twice: one content id, or one known version
@@ -251,6 +313,52 @@ def base_program(contents, program):
     return bases[0] if bases else None
 
 
+def emulator_store(folder):
+    """'ryujinx', 'yuzu' (yuzu and the forks with its layout: eden, citron, sudachi, suyu) or None: whether
+    the folder is an emulator's installed-content folder (nand\\user, sdmc\\Nintendo, Ryujinx's bis\\user or
+    sdcard\\Nintendo + \\Contents\\registered). The emulators keep there what was installed into them - an
+    update, DLC - while a game they play stays where its file is (their game folders)."""
+    parts = [p.lower() for p in os.path.normpath(os.path.abspath(folder)).replace("\\", "/").split("/") if p]
+    if len(parts) < 3 or parts[-2:] != ["contents", "registered"]:
+        return None
+    if "ryujinx" in parts:
+        return "ryujinx"
+    if parts[-3] in ("user", "nintendo"):
+        return "yuzu"
+    return None
+
+
+EMULATOR_HINT = {
+    "ryujinx": ("Ryujinx does not keep games in this folder: choose the folder with the game's .nsp or .xci and its "
+                "13.0.5 update (Ryujinx lists it under Options > Settings > General > Game Directories)."),
+    "yuzu": ("The emulator keeps only what was installed into it here (an update, DLC); the game itself stays where its "
+             "file is: choose the folder with the game's .nsp or .xci, with the 13.0.5 update's .nsp copied next to it."),
+}
+
+
+def folder_problem(result, program, app=APP_ID):
+    """Why the folder can't be built from, for a person, or None (then pick_program's choice and
+    game_version.scan_problem decide). Said here, by the installers' check of the folder, rather than by
+    the build after the compiler's download: a folder with no game files; one with the game's update or
+    DLC but not the game; an update whose data is a patch with no game (base) beside it - the build's
+    step 4 (write_romfs_cfg) needs both in the one folder."""
+    contents = result["contents"]
+    hint = EMULATOR_HINT.get(emulator_store(result.get("folder") or ""))
+    if not contents and not result.get("unread"):
+        return " ".join(["there are no game files here (.nsp, .xci, .nsz or .nca).", hint or
+                         "Choose the folder with the game's .nsp or .xci and its 13.0.5 update."])
+    ours = [c for c in contents if int(c["app"], 16) == app]
+    if ours and not any(c["type"] == "program" for c in ours):
+        what = "DLC" if all(c["kind"] == "dlc" for c in ours) else "files"
+        return " ".join([f"there are the game's {what} here, but not the game itself (its .nsp or .xci).",
+                         hint or "Put the game's .nsp or .xci and its 13.0.5 update in this folder."])
+    if program and program.get("romfs") == "patch" and not base_program(contents, program):
+        return " ".join(["there is the game's update here, but not the game itself (its .nsp or .xci, or its "
+                         "program .nca): OpenSmash needs both in one folder.",
+                         hint or "Copy the game's .nsp or .xci into this folder."])
+    return None
+
+
 def summary(result, app=APP_ID):
     """Lines for a person: the game's contents, then what else the folder holds."""
     contents = result["contents"]
@@ -263,7 +371,8 @@ def summary(result, app=APP_ID):
         if c["type"] != "program":
             continue
         what = "the game (base)" if c["kind"] == "base" else "the game's update"
-        version = c["display_version"] or (version_string(c["version"]) if c["version"] is not None else "version unknown")
+        version = game_version.program_version(c) or (version_string(c["version"]) if c["version"] is not None
+                                                        else "version unknown")
         where = f"{c['name']} in {c['container']}" if c["container"] else c["name"]
         state = {"plain": "readable in place", "encrypted": "encrypted, will be decrypted",
                  "patch": "a patch over the base"}.get(c["romfs"], "no game data inside")
@@ -290,15 +399,19 @@ def main():
     ap.add_argument("folder")
     ap.add_argument("--keys", required=True, help="folder with prod.keys and title.keys")
     ap.add_argument("--json", action="store_true", help="the scan as JSON, with the program to build from under 'program'")
+    ap.add_argument("--convert-nsz", action="store_true",
+                    help="make each .nsz plain first (minutes) to read its program's data version; without it an .nsz is read in place")
     a = ap.parse_args()
     if not os.path.isdir(a.folder):
         raise SystemExit(f"there is no folder {a.folder}")
-    result = scan(a.folder, a.keys)
+    result = scan(a.folder, a.keys, convert_nsz=a.convert_nsz)
     try:
         program = pick_program(result["contents"])
-        problem = None
+        problem = folder_problem(result, program) or game_version.scan_problem(program)
+        if problem:   # (the installer's window then says so, before the build starts)
+            program = None
     except Error as e:
-        program, problem = None, str(e)
+        program, problem = None, folder_problem(result, None) or str(e)
     result["program"] = program
     result["problem"] = problem
     result["summary"] = summary(result)

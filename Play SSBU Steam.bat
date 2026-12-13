@@ -16,7 +16,6 @@ cd /d "%~dp0"
 call tools\pick_version.bat || (pause & exit /b 1)
 call tools\find_python.bat || (pause & exit /b 1)
 %PY% -u tools\steam_setup.py || (pause & exit /b 1)
-call tools\play_setup.bat || (pause & exit /b 1)
 set "SSBU_BUILD="
 for /f "tokens=1,2" %%a in ('findstr /b /c:"main " "%SSBU_TREE%\version.txt"') do set "SSBU_BUILD=%%b"
 if not defined SSBU_BUILD (

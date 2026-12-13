@@ -9,11 +9,11 @@ import tempfile
 import unittest
 
 WORK = Path(__file__).resolve().parent
-PS = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+PS = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
 SCRIPT = WORK.parent / 'tools/Unlock-All-Fighters.ps1'
 ORIGINAL = runpy.run_path(str(WORK.parent / 'tools/unlock_all.py'), run_name='unlock_reference')
-# The tools pick the save layout by the game version's main module; 11.0.0's build ID.
-BUILD_ID = '4A3F8ED7DCCE3AD4541A3A2F7622B5B57FC8A55C'
+# The tools check the game version by its main module: 13.0.5's build ID.
+BUILD_ID = '21450C647B8C5940ED5B68218EA128FD3C5D597D'
 _VERSION, SAVE_SIZE, FLAGS, RECORDS = ORIGINAL['LAYOUTS'][BUILD_ID]
 
 
@@ -27,28 +27,34 @@ def write_main(tree, build_id):
     path.write_bytes(head)
 
 
+def write_save(tree):
+    """A made-up <tree>/save/user/save_data/system_data.bin of the known layout; (its path, its bytes)."""
+    save = tree / 'save/user/save_data/system_data.bin'
+    save.parent.mkdir(parents=True)
+    data = bytearray(SAVE_SIZE)
+    struct.pack_into('<I', data, 0, len(data))
+    for n in ORIGINAL['STARTERS']:
+        data[FLAGS + n * 8] = 1
+    # A locked rematch candidate with an existing encounter order.
+    data[FLAGS + 10 * 8 + 1] = 3
+    data[FLAGS + 10 * 8 + 4] = 1
+    save.write_bytes(data)
+    return save, bytes(data)
+
+
+@unittest.skipUnless(PS.exists(), 'Windows PowerShell only')
 class UnlockTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='unlock-test-', dir=WORK)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         write_main(self.root, BUILD_ID)
-        self.save = self.root / 'save/user/save_data/system_data.bin'
-        self.save.parent.mkdir(parents=True)
-        data = bytearray(SAVE_SIZE)
-        struct.pack_into('<I', data, 0, len(data))
-        for n in ORIGINAL['STARTERS']:
-            data[FLAGS + n * 8] = 1
-        # A locked rematch candidate with an existing encounter order.
-        data[FLAGS + 10 * 8 + 1] = 3
-        data[FLAGS + 10 * 8 + 4] = 1
-        self.before = bytes(data)
-        self.save.write_bytes(data)
+        self.save, self.before = write_save(self.root)
 
     def invoke(self, *args, mock_processes=True):
         # Only the process listing is mocked: the user's real running game stays untouched.
         command = 'function Get-Process { @() }; ' if mock_processes else ''
-        command += (f"& '{str(SCRIPT).replace(chr(39), chr(39)*2)}' -Tree '{self.root}' -SavePath '{self.save}' "
+        command += (f"& '{str(SCRIPT).replace(chr(39), chr(39)*2)}' -Root '{self.root}' -SavePath '{self.save}' "
                     + ' '.join(args))
         return subprocess.run([str(PS), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], capture_output=True, text=True)
 
@@ -84,7 +90,7 @@ class UnlockTests(unittest.TestCase):
         reference = self.root / 'reference/save/user/save_data/system_data.bin'
         reference.parent.mkdir(parents=True)
         reference.write_bytes(self.before)
-        comparison = subprocess.run([sys.executable, str(WORK.parent / 'tools/unlock_all.py'), '--tree', str(self.root),
+        comparison = subprocess.run([sys.executable, str(WORK.parent / 'tools/unlock_all.py'), '--root', str(self.root),
                                      '--save', str(reference)], capture_output=True, text=True)
         self.assertEqual(comparison.returncode, 0, comparison.stdout + comparison.stderr)
         self.assertEqual(reference.read_bytes()[flags:flags + 8 * 74], data[flags:flags + 8 * 74])
@@ -102,13 +108,6 @@ class UnlockTests(unittest.TestCase):
         self.assertEqual(self.save.read_bytes(), data)
         self.assertFalse((self.root / 'save_backups').exists())
 
-    def test_current_1303_layout_supported(self):
-        write_main(self.root, '730C2141EEBF9885E4857E7E50EAE441D46925DF')
-        result = self.invoke('-DryRun')
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('Game version 13.0.3', result.stdout)
-        self.assertEqual(self.save.read_bytes(), self.before)
-
     def test_invalid_module_rejected(self):
         (self.root / 'dump/exefs/main').write_bytes(b'bad module')
         result = self.invoke()
@@ -118,12 +117,12 @@ class UnlockTests(unittest.TestCase):
         self.assertFalse((self.root / 'save_backups').exists())
 
     def test_unknown_game_version_rejected(self):
-        # A game version whose save layout the tools don't know: both refuse and change nothing.
-        write_main(self.root, '00112233445566778899AABBCCDDEEFF01234567')
+        # Another game version (11.0.0's main): both refuse and change nothing.
+        write_main(self.root, '4A3F8ED7DCCE3AD4541A3A2F7622B5B57FC8A55C')
         result = self.invoke()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('knows the save layout', result.stdout + result.stderr)
-        python = subprocess.run([sys.executable, str(WORK.parent / 'tools/unlock_all.py'), '--tree', str(self.root),
+        python = subprocess.run([sys.executable, str(WORK.parent / 'tools/unlock_all.py'), '--root', str(self.root),
                                  '--save', str(self.save)], capture_output=True, text=True)
         self.assertNotEqual(python.returncode, 0)
         self.assertEqual(self.save.read_bytes(), self.before)
@@ -131,11 +130,43 @@ class UnlockTests(unittest.TestCase):
 
     def test_running_game_guard_preserves_save(self):
         # A deterministic process-list mock with one item tests the refusal path.
-        command = f"function Get-Process {{ [pscustomobject]@{{Id=1}} }}; & '{SCRIPT}' -Tree '{self.root}' -SavePath '{self.save}'"
+        command = f"function Get-Process {{ [pscustomobject]@{{Id=1}} }}; & '{SCRIPT}' -Root '{self.root}' -SavePath '{self.save}'"
         result = subprocess.run([str(PS), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Close every SSBU', result.stdout)
         self.assertEqual(self.save.read_bytes(), self.before)
+
+    def test_unfinished_save_refused(self):
+        (self.root / 'save/user.commit').write_text('ssbu-save-journal 1\n')
+        result = self.invoke()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('stopped while it saved', result.stdout)
+        self.assertEqual(self.save.read_bytes(), self.before)
+        self.assertFalse((self.root / 'save_backups').exists())
+
+
+class UnfinishedSaveTests(unittest.TestCase):
+    """The game stopped mid-commit leaves save/<user>.commit, and its next start finishes that commit
+    (runtime/hle_fs.c), which could write over an unlock made before: unlock_all.py refuses."""
+
+    def test_refused(self):
+        temp = tempfile.TemporaryDirectory(prefix='unlock-test-', dir=WORK)
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        write_main(root, BUILD_ID)
+        save, before = write_save(root)
+        (root / 'save/user.commit').write_text('ssbu-save-journal 1\n')
+        result = subprocess.run([sys.executable, str(WORK.parent / 'tools/unlock_all.py'), '--root', str(root), '--save', str(save)],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('stopped while it saved', result.stdout + result.stderr)
+        self.assertEqual(save.read_bytes(), before)
+        self.assertFalse((root / 'save_backups').exists())
+        (root / 'save/user.commit').unlink()
+        result = subprocess.run([sys.executable, str(WORK.parent / 'tools/unlock_all.py'), '--root', str(root), '--save', str(save)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(save.read_bytes(), before)
 
 
 if __name__ == '__main__':

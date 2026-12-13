@@ -6,12 +6,13 @@ Usage:
   nca.py exefs     <file.nca> --keys <dir> --out <dir>
   nca.py romfs-ls  <file.nca> --keys <dir>
   nca.py romfs-get <file.nca> --keys <dir> --out <dir> [--match <substr>] [--flat]
-  nca.py romfs-cfg <file.nca> --keys <dir> --out <romfs.cfg>
-  nca.py aoc-cfg   <dir> --keys <dir> --out <aoc.cfg> [--app <title id>]
+  nca.py romfs-cfg <file.nca> --keys <dir> --out <romfs.cfg> [--in-place]
+  nca.py aoc-cfg   <dir or file>... --keys <dir> --out <aoc.cfg> [--app <title id>] [--merge]
 
 aoc-cfg lists the add-on content (DLC) in a folder, from the metadata of each package, for the
 runtime's nn::aoc: a registered-content folder (e.g. yuzu's nand/user/Contents/registered) or a
-folder of DLC .nsp files, or both.
+folder of DLC .nsp/.xci/.nsz files, or both; or package files named one by one. --merge adds them
+to the list --out already holds (the launcher's Settings > DLC) instead of writing it anew.
 
 The romfs-* commands also take a RomFS image on its own (a romfs.bin another tool wrote) or a
 romfs.cfg (the file the runtime reads, plain or layered - see RomfsImage) in place of the NCA;
@@ -312,6 +313,93 @@ def read_layers(path):
     return size, [(at, src, off) for at, off, src, _ in struct.iter_unpack("<QQII", data[24:24 + count * 24])]
 
 
+# ---- an encrypted NCA read in place: romfs.crypt ---------------------------------------
+# The game as the Switch stores it has its RomFS section encrypted (AES-128-CTR). It was always decrypted into a
+# copy in dump/modules (14 GB, over a minute) for the runtime and the tools to read in place. With
+# `romfs-cfg --in-place` (tools/build_game.py: SSBU_DATA_IN_PLACE=1) no copy is made: romfs.cfg names the game's
+# own file (the .nca, or the .xci/.nsp it is in), and romfs.crypt, beside romfs.cfg, says which bytes of that file
+# are encrypted and how: a line "<file>\t<from>\t<to>\t<nca>\t<key>\t<counter>" for file bytes [from, to),
+# AES-128-CTR under <key> (32 hex digits) with the counter <counter> (16 hex digits, the upper half) and
+# (offset - <nca>) / 16 (the lower half; <nca>: where the NCA starts in the file). The runtime (hle_fs.c) and
+# RomfsImage decrypt what they read of those bytes. The key is the game's own content key, as the decrypted copy
+# was the game's own data: it stays in the player's folder, and is never printed.
+CRYPT_FILE = "romfs.crypt"
+
+
+def _same(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def crypt_file(cfg):
+    return os.path.join(os.path.dirname(os.path.abspath(cfg)), CRYPT_FILE)
+
+
+def read_crypt(cfg):
+    """{file (normalised): [(from, to, nca, key, counter)]} of the romfs.crypt beside a romfs.cfg; {} without one."""
+    out = {}
+    try:
+        with open(crypt_file(cfg), encoding="utf-8") as f:
+            for line in f.read().splitlines():
+                p = line.split("\t")
+                if len(p) == 6:
+                    out.setdefault(_same(p[0]), []).append((int(p[1]), int(p[2]), int(p[3]), bytes.fromhex(p[4]), bytes.fromhex(p[5])))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def add_crypt(cfg, path, start, end, nca, key, counter):
+    """romfs.crypt beside `cfg` with this region of `path` (its earlier lines for the same file replaced)."""
+    name = crypt_file(cfg)
+    keep = []
+    try:
+        with open(name, encoding="utf-8") as f:
+            keep = [l for l in f.read().splitlines() if l.strip() and _same(l.split("\t")[0]) != _same(path)]
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(name), exist_ok=True)
+    with open(name, "w", encoding="utf-8", newline="\n") as f:
+        f.writelines(l + "\n" for l in keep + [f"{os.path.abspath(path)}\t{start}\t{end}\t{nca}\t{key.hex()}\t{counter.hex()}"])
+
+
+class CryptFile:
+    """A file read with its encrypted regions (read_crypt's) decrypted: seek, tell, read, close, name."""
+    def __init__(self, path, regions):
+        self.f, self.name, self.regions = open(path, "rb"), path, sorted(regions)
+
+    def seek(self, off, whence=0):
+        return self.f.seek(off, whence)
+
+    def tell(self):
+        return self.f.tell()
+
+    def close(self):
+        self.f.close()
+
+    def read(self, size=-1):
+        at = self.f.tell()
+        data = self.f.read(size)
+        out = None
+        for start, end, nca, key, counter in self.regions:
+            lo, hi = max(at, start), min(at + len(data), end)
+            if lo >= hi:
+                continue
+            if out is None:
+                out = bytearray(data)
+            rel = lo - nca
+            pad = rel & 0xF
+            iv = counter + ((rel - pad) >> 4).to_bytes(8, "big")
+            cipher = AES.new(key, AES.MODE_CTR, nonce=b"", initial_value=int.from_bytes(iv, "big"))
+            out[lo - at:hi - at] = cipher.decrypt(bytes(pad) + bytes(out[lo - at:hi - at]))[pad:]
+        return data if out is None else bytes(out)
+
+
+def open_source(path, crypt):
+    """A romfs.cfg's source file opened for reading: decrypting when romfs.crypt (crypt: read_crypt's) lists it."""
+    regions = crypt.get(_same(path))
+    return CryptFile(path, regions) if regions else open(path, "rb")
+
+
 class RomfsImage:
     """The game's RomFS image, from the romfs.cfg the runtime reads (runtime/hle_fs.c):
       plain:   "<file>\\n<byte offset>\\n" - the image in place inside one file (the base NCA)
@@ -323,19 +411,29 @@ class RomfsImage:
     def __init__(self, cfg):
         with open(cfg, encoding="utf-8-sig") as f:
             lines = [l.strip() for l in f.read().splitlines() if l.strip()]
+        self.crypt = read_crypt(cfg)   # (sources that are the game's own encrypted file, read in place: romfs.crypt)
         if lines and lines[0] == "layered":
             self.size, self.entries = read_layers(lines[1])
             self.at = [e[0] for e in self.entries]
-            self.sources = [open(p, "rb") for p in lines[2:]]
+            self.paths = lines[2:]
+            self.sources = [open_source(p, self.crypt) for p in self.paths]
         else:
             self.entries = None
-            self.f = open(lines[0], "rb")
+            self.paths = lines[:1]
+            self.f = open_source(lines[0], self.crypt)
             self.base = int(lines[1])
+
+    def close(self):
+        for f in self.sources if self.entries is not None else [self.f]:
+            f.close()
 
     def read(self, off, size):
         if self.entries is None:
-            self.f.seek(self.base + off)
-            return self.f.read(size)
+            try:
+                self.f.seek(self.base + off)
+                return self.f.read(size)
+            except OSError as e:   # (a disk's read error: named with its file, which the error itself doesn't say)
+                raise OSError(e.errno, e.strerror, self.paths[0]) from e
         out = bytearray()
         k = bisect.bisect_right(self.at, off) - 1
         while size > 0 and 0 <= k < len(self.entries):
@@ -346,8 +444,11 @@ class RomfsImage:
                 out += bytes(n)
             else:
                 f = self.sources[src]
-                f.seek(soff + (off - at))
-                out += f.read(n)
+                try:
+                    f.seek(soff + (off - at))
+                    out += f.read(n)
+                except OSError as e:
+                    raise OSError(e.errno, e.strerror, self.paths[src]) from e
             off += n
             size -= n
             k += 1
@@ -409,9 +510,44 @@ def copy_out(sec, off, size, dest, chunk=64 << 20):
         print(file=sys.stderr)
 
 
-def aoc_cfg(root, keydir, out, app):
+AOC_PACKAGES = (".nsp", ".xci", ".nsz")   # (an .nsz keeps its metadata NCA plain: read in place as an .nsp's)
+
+
+def aoc_lines(path):
+    """{index: line} of an aoc.cfg already written (by aoc-cfg, or by hand: a bare index is a line too)."""
+    lines = {}
+    if not os.path.isfile(path):
+        return lines
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            words = line.split()
+            if not words or words[0].startswith("#"):
+                continue
+            try:
+                index = int(words[0])
+            except ValueError:
+                continue
+            if index > 0:
+                lines[index] = line if line.endswith("\n") else line + "\n"
+    return lines
+
+
+def aoc_version(line):
+    """The package version an aoc.cfg line names ("v<n>", its third word), -1 when it names none."""
+    words = line.split()
+    try:
+        return int(words[2][1:]) if len(words) > 2 and words[2].startswith("v") else -1
+    except ValueError:
+        return -1
+
+
+def aoc_cfg(root, keydir, out, app, merge=False):
     """Write "<index> <title id> ..." for each AddOnContent package of one application, from
-    installed content (.nca files) and DLC packages (.nsp files) anywhere under `root`."""
+    installed content (.nca files) and packages (.nsp and .xci files) anywhere under `root`.
+    `root` may be a list of folders and package files (the launcher's Settings > DLC hands the
+    files the player picked). With `merge`, the add-on contents `out` already lists stay (the
+    newest version of each wins), and when the files hold none of this application's, `out` is
+    left as it was ("no add-on content", said on stdout)."""
     found = {}   # application id -> {index: line}
 
     def meta(nca):
@@ -432,28 +568,51 @@ def aoc_cfg(root, keydir, out, app):
             if have is None or int(have.split()[2][1:]) < version >> 16:   # the newest version wins
                 found[owner][index] = line
 
-    for dp, _dirs, files in os.walk(root):
-        for f in files:
-            path = os.path.join(dp, f)
-            try:
-                if f.endswith(".nca"):
-                    meta(Nca(path, keydir))
-                elif f.endswith(".nsp"):
-                    for _name, nca in nsp_ncas(path, keydir, ".cnmt.nca"):
-                        meta(nca)
-            except SystemExit:   # content under a title key we lack: not metadata
-                continue
+    def look(path):
+        f = os.path.basename(path)
+        try:
+            if f.endswith(".nca"):
+                meta(Nca(path, keydir))
+            elif f.lower().endswith(AOC_PACKAGES):   # (a game card dump can hold the DLC too)
+                for _name, nca in nsp_ncas(path, keydir, ".cnmt.nca"):
+                    meta(nca)
+        except SystemExit:   # content under a title key we lack: not metadata
+            pass
+
+    roots = [root] if isinstance(root, str) else list(root)
+    for r in roots:
+        if os.path.isfile(r):   # (a package picked on its own)
+            look(r)
+            continue
+        if not os.path.isdir(r):
+            raise SystemExit(f"{r}: no such file or folder")
+        for dp, _dirs, files in os.walk(r):
+            for f in files:
+                look(os.path.join(dp, f))
     if app is None:
         if len(found) > 1:
             raise SystemExit("add-on content of several applications: pick one with --app " +
                              " ".join(f"{a:016X}" for a in found))
         app = next(iter(found), None)
-    entries = sorted(found.get(app, {}).items())
+    new = found.get(app, {})
+    if merge and not new:   # (not an error: build_game.py's step 7 reads an empty dlc folder again this way)
+        print(f"no add-on content (DLC) of {app or 0:016X} in {', '.join(roots)}: {out} not changed")
+        return
+    lines = aoc_lines(out) if merge else {}
+    before = len(lines)
+    for index, line in new.items():
+        if index not in lines or aoc_version(lines[index]) < aoc_version(line):
+            lines[index] = line
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    with open(out, "w", newline="\n") as f:
+    tmp = out + ".tmp"   # (written whole, then put in place: the game never reads half a list)
+    with open(tmp, "w", newline="\n") as f:
         f.write(f"# add-on content of {app or 0:016X}: <index> <title id> <version> (tools/nca.py aoc-cfg)\n")
-        f.writelines(line for _, line in entries)
-    print(f"wrote {out}: {len(entries)} add-on contents")
+        f.writelines(line for _, line in sorted(lines.items()))
+    os.replace(tmp, out)
+    if merge:
+        print(f"found {len(new)} add-on contents; wrote {out}: {len(lines)} add-on contents ({len(lines) - before} new)")
+    else:
+        print(f"wrote {out}: {len(lines)} add-on contents")
 
 
 def decrypt_nca(nca, out, chunk=64 << 20):
@@ -508,18 +667,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["info", "exefs", "romfs-ls", "romfs-get", "romfs-cfg", "aoc-cfg", "decrypt"])
     ap.add_argument("nca")
+    ap.add_argument("more", nargs="*", help="aoc-cfg: more folders or package files to read")
     ap.add_argument("--keys")
     ap.add_argument("--out")
     ap.add_argument("--match", default="")
     ap.add_argument("--flat", action="store_true", help="romfs-get: every file straight into --out, without its folders")
     ap.add_argument("--app", type=lambda s: int(s, 16), help="aoc-cfg: the application whose add-on content to list")
     ap.add_argument("--inner", help="the NCA of that name inside the package (an .nsp or .xci) given in place of an NCA")
+    ap.add_argument("--in-place", action="store_true",
+                    help="romfs-cfg: an encrypted RomFS is read where it is, decrypted as it is read (romfs.crypt), instead of refused")
+    ap.add_argument("--merge", action="store_true",
+                    help="aoc-cfg: keep the add-on contents --out already lists and add the ones found (none found: --out unchanged)")
     a = ap.parse_args()
 
     if a.cmd == "aoc-cfg":
         if not (a.keys and a.out):
             raise SystemExit("aoc-cfg needs --keys <dir> and --out <aoc.cfg>")
-        return aoc_cfg(a.nca, a.keys, a.out, a.app)
+        return aoc_cfg([a.nca] + a.more, a.keys, a.out, a.app, a.merge)
+    if a.more:
+        raise SystemExit(f"{a.cmd} reads one file: {a.nca}")
     if a.inner:   # an NCA inside an NSP or XCI, read in place (with an NSP's own tickets)
         if not a.keys:
             raise SystemExit("--keys <dir> is needed to read an NCA")
@@ -556,10 +722,14 @@ def main():
         print(f"total {total} bytes")
     elif a.cmd == "romfs-cfg":   # where the runtime finds the RomFS: "<nca path>\n<byte offset>\n"
         sec = nca.section(0)
-        if sec.enc_type != 1 and not nca.plaintext:
-            raise SystemExit("the RomFS section is encrypted; the runtime reads it in place only when it is not")
+        encrypted = sec.enc_type != 1 and not nca.plaintext
+        if encrypted and not (a.in_place and sec.enc_type == 3):
+            raise SystemExit("the RomFS section is encrypted; the runtime reads it in place only when it is not"
+                             + (" or, with --in-place, when it is AES-CTR" if a.in_place else ""))
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
         at = getattr(nca, "base", 0) + sec.start + sec.data_off   # (base: where the NCA starts in its package)
+        if encrypted:   # (read in place, decrypted as it is read: romfs.crypt)
+            add_crypt(a.out, a.nca, nca.base + sec.start, nca.base + sec.end, nca.base, nca.body_key, sec.ctr_hi)
         with open(a.out, "w") as f:
             f.write(f"{os.path.abspath(a.nca)}\n{at}\n")
         print(f"wrote {a.out}: RomFS at byte {at:#x} of {a.nca}")

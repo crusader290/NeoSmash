@@ -10,14 +10,22 @@
  * to each protected page itself, with no signal, and a scan reports (and re-protects) the
  * written ones. Older kernels get a fallback that protects pages with mprotect and takes the
  * first write as a SIGSEGV (rt_ww_fault, from the fault handler); system calls cannot write
- * such pages, so I/O into guest memory goes through rt_ww_prepare_write first. */
+ * such pages, so I/O into guest memory goes through rt_ww_prepare_write first.
+ *
+ * macOS builds this file too. There the memory functions and the write watch (16 KiB pages,
+ * protection only) are runtime/macos/memory.c's and the fibers runtime/macos/fiber.c's; what
+ * stays here differs in small ways (__APPLE__): condition variables wait on an address
+ * (runtime/macos/platform.c), thread ids are Mach thread ports, priorities are QoS classes,
+ * and the clock is mach_absolute_time. */
 #define _GNU_SOURCE 1
+#include <ctype.h>
 #include <dirent.h>
 #include <execinfo.h>
 #include <fcntl.h>
-#include <fnmatch.h>
+#ifndef __APPLE__
 #include <linux/futex.h>
 #include <linux/userfaultfd.h>
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
@@ -28,6 +36,12 @@
 #include <sys/syscall.h>
 #include <sched.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#include <mach-o/ldsyms.h>
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#endif
 
 #include <windows.h>
 
@@ -58,8 +72,10 @@ DWORD rt_win32_error(int err) {
 static BOOL fail_errno(void) { last_error = rt_win32_error(errno); return FALSE; }
 
 /* ---- locks and condition variables ------------------------------------------------------- */
+#ifndef __APPLE__
 _Static_assert(offsetof(CRITICAL_SECTION, OwningThread) == offsetof(pthread_mutex_t, __data.__owner) && sizeof(CRITICAL_SECTION) == sizeof(pthread_mutex_t),
                "CRITICAL_SECTION's OwningThread is glibc's mutex owner");
+#endif
 
 void InitializeCriticalSection(CRITICAL_SECTION *cs) {
     pthread_mutexattr_t a;
@@ -67,8 +83,41 @@ void InitializeCriticalSection(CRITICAL_SECTION *cs) {
     pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&cs->m, &a);
     pthread_mutexattr_destroy(&a);
+#ifdef __APPLE__
+    cs->OwningThread = 0;
+    cs->depth = 0;
+#endif
 }
 
+#ifdef __APPLE__
+/* (runtime/macos/platform.c: os_sync_wait_on_address, or __ulock_wait2 before macOS 14.4) */
+int rt_futex_wait(volatile int *addr, int value, DWORD ms);
+void rt_futex_wake(volatile int *addr, int all);
+
+void WakeConditionVariable(CONDITION_VARIABLE *cv) {
+    __atomic_add_fetch(&cv->seq, 1, __ATOMIC_SEQ_CST);
+    rt_futex_wake(&cv->seq, 0);
+}
+
+void WakeAllConditionVariable(CONDITION_VARIABLE *cv) {
+    __atomic_add_fetch(&cv->seq, 1, __ATOMIC_SEQ_CST);
+    rt_futex_wake(&cv->seq, 1);
+}
+
+/* Wait for the sequence number to move on from `seq`: 1 woken (or spuriously), 0 timed out. */
+static int cv_wait(CONDITION_VARIABLE *cv, int seq, DWORD ms) { return rt_futex_wait(&cv->seq, seq, ms); }
+
+/* (through Leave and Enter, which keep OwningThread and the recursion depth right: another
+ * thread holds it while this one waits) */
+BOOL SleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, DWORD ms) {
+    int seq = __atomic_load_n(&cv->seq, __ATOMIC_SEQ_CST);
+    LeaveCriticalSection(cs);
+    int woken = cv_wait(cv, seq, ms);
+    EnterCriticalSection(cs);
+    if (!woken) { last_error = WAIT_TIMEOUT; return FALSE; }
+    return TRUE;
+}
+#else
 static long futex(volatile int *addr, int op, int val, const struct timespec *timeout) {
     return syscall(SYS_futex, addr, op, val, timeout, NULL, 0);
 }
@@ -99,6 +148,7 @@ BOOL SleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, DWOR
     if (!woken) { last_error = WAIT_TIMEOUT; return FALSE; }
     return TRUE;
 }
+#endif
 
 BOOL SleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *l, DWORD ms, ULONG flags) {
     int seq = __atomic_load_n(&cv->seq, __ATOMIC_SEQ_CST);
@@ -149,11 +199,13 @@ typedef struct Obj {
     pthread_cond_t cv;
     int signaled, manual;          /* events; threads: signaled once finished */
     pthread_t thread;
-    volatile pid_t tid;
+    volatile RtTid tid;
     LPTHREAD_START_ROUTINE fn;
     void *param;
     int fd;                        /* files */
-    DIR *dir;                      /* searches */
+    DIR *dir;                      /* searches: the names found, in order, and the next one */
+    char **names;
+    int nnames, next;
     u64 due_ns;                    /* timers: when (CLOCK_MONOTONIC), while armed */
     int armed;
     char dir_path[1024], pattern[256];
@@ -172,7 +224,9 @@ static Obj *new_obj(int type) {
     pthread_mutex_init(&o->m, NULL);
     pthread_condattr_t a;
     pthread_condattr_init(&a);
+#ifndef __APPLE__   /* (macOS: no choice of clock - its waits are relative, see WaitForSingleObject) */
     pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+#endif
     pthread_cond_init(&o->cv, &a);
     pthread_condattr_destroy(&a);
     return o;
@@ -188,6 +242,8 @@ static void obj_release(Obj *o) {
     if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL)) return;
     if (o->fd >= 0) close(o->fd);
     if (o->dir) closedir(o->dir);
+    for (int i = 0; i < o->nnames; i++) free(o->names[i]);
+    free(o->names);
     pthread_mutex_destroy(&o->m);
     pthread_cond_destroy(&o->cv);
     o->magic = 0;
@@ -208,6 +264,15 @@ BOOL CloseHandle(HANDLE h) {
     return TRUE;
 }
 
+#ifdef __APPLE__
+/* (runtime/macos/platform.c: mach_absolute_time in nanoseconds, and a timer the system does
+ * not put off) */
+u64 rt_uptime_ns(void);
+u64 rt_uptime_hz(void);
+void rt_sleep_until_ns(u64 t);
+static u64 monotonic_ns(void) { return rt_uptime_ns(); }
+static void sleep_until_ns(u64 t) { rt_sleep_until_ns(t); }
+#else
 static u64 monotonic_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -218,6 +283,7 @@ static void sleep_until_ns(u64 t) {
     struct timespec ts = {(time_t)(t / 1000000000ull), (long)(t % 1000000000ull)};
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
 }
+#endif
 
 /* A timer: sleeps until it is due (then disarms it) or ms have passed. */
 static DWORD wait_timer(Obj *o, DWORD ms) {
@@ -243,6 +309,19 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
     Obj *o = obj_of(h, 0);
     if (o && o->type == H_TIMER) return wait_timer(o, ms);
     if (!o || (o->type != H_THREAD && o->type != H_EVENT)) { last_error = ERROR_INVALID_HANDLE; return WAIT_FAILED; }
+#ifdef __APPLE__   /* (the time left, each time round: a relative wait) */
+    u64 until = ms == INFINITE ? 0 : monotonic_ns() + (u64)ms * 1000000ull;
+    pthread_mutex_lock(&o->m);
+    while (!o->signaled) {
+        if (ms == 0) break;
+        if (ms == INFINITE) { pthread_cond_wait(&o->cv, &o->m); continue; }
+        u64 now = monotonic_ns(), ns = until - now;
+        if (now >= until) break;
+        if (ns > 1000000) ns /= 2;   /* (a timed wait may run late by a share of its length: half the rest at a time) */
+        struct timespec left = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
+        pthread_cond_timedwait_relative_np(&o->cv, &o->m, &left);
+    }
+#else
     struct timespec until;
     if (ms != INFINITE) {
         clock_gettime(CLOCK_MONOTONIC, &until);
@@ -256,6 +335,7 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
         if (ms == INFINITE) pthread_cond_wait(&o->cv, &o->m);
         else if (pthread_cond_timedwait(&o->cv, &o->m, &until) == ETIMEDOUT) break;
     }
+#endif
     int got = o->signaled;
     if (got && o->type == H_EVENT && !o->manual) o->signaled = 0;
     pthread_mutex_unlock(&o->m);
@@ -316,15 +396,21 @@ BOOL ResetEvent(HANDLE h) {
 /* ---- threads ------------------------------------------------------------------------------ */
 /* Full thread descriptions by thread id: the profiler's and backtraces' names. */
 #define DESCS 1024
-static struct { volatile pid_t tid; char text[112]; } descs[DESCS];
+static struct { volatile RtTid tid; char text[112]; } descs[DESCS];
 static pthread_mutex_t descs_lock = PTHREAD_MUTEX_INITIALIZER;
 
-const char *rt_thread_description(pid_t tid) {
+#ifdef __APPLE__
+static RtTid self_tid(void) { return pthread_mach_thread_np(pthread_self()); }   /* (no system call, no thread-local) */
+#else
+static RtTid self_tid(void) { return gettid(); }
+#endif
+
+const char *rt_thread_description(RtTid tid) {
     for (u32 i = 0; i < DESCS; i++) if (descs[i].tid == tid) return descs[i].text;
     return "";
 }
 
-static void set_description(pid_t tid, const char *text) {
+static void set_description(RtTid tid, const char *text) {
     pthread_mutex_lock(&descs_lock);
     int slot = -1;
     for (u32 i = 0; i < DESCS && slot < 0; i++) if (descs[i].tid == tid) slot = (int)i;
@@ -336,13 +422,13 @@ static void set_description(pid_t tid, const char *text) {
     pthread_mutex_unlock(&descs_lock);
 }
 
-static void forget_description(pid_t tid) {
+static void forget_description(RtTid tid) {
     pthread_mutex_lock(&descs_lock);
     for (u32 i = 0; i < DESCS; i++) if (descs[i].tid == tid) descs[i].tid = 0;
     pthread_mutex_unlock(&descs_lock);
 }
 
-DWORD GetCurrentThreadId(void) { return (DWORD)gettid(); }
+DWORD GetCurrentThreadId(void) { return (DWORD)self_tid(); }
 DWORD GetCurrentProcessId(void) { return (DWORD)getpid(); }
 HANDLE GetCurrentThread(void) { return PSEUDO_THREAD; }
 HANDLE GetCurrentProcess(void) { return PSEUDO_PROCESS; }
@@ -358,7 +444,7 @@ void rt_thread_signal_stack(void) {
 
 static void *thread_start(void *arg) {
     Obj *o = arg;
-    o->tid = gettid();
+    o->tid = self_tid();
     rt_thread_signal_stack();
     DWORD code = o->fn(o->param);
     (void)code;
@@ -380,6 +466,12 @@ HANDLE CreateThread(void *security, SIZE_T stack, LPTHREAD_START_ROUTINE fn, LPV
     if (!stack) stack = 8u << 20;
     stack = (stack + 0xFFFF) & ~(SIZE_T)0xFFFF;
     pthread_attr_setstacksize(&a, stack);
+#ifdef __APPLE__
+    /* The game's threads (the guest's, the renderer, audio, input) keep pace with frames: on
+     * Apple silicon a thread's class decides between the performance and efficiency cores.
+     * Those that may wait lower themselves (SetThreadPriority). */
+    pthread_attr_set_qos_class_np(&a, QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     int err = pthread_create(&o->thread, &a, thread_start, o);
     pthread_attr_destroy(&a);
     if (err) { o->refs = 1; obj_release(o); last_error = rt_win32_error(err); return NULL; }
@@ -398,7 +490,7 @@ DWORD GetThreadId(HANDLE thread) {
     return o ? (DWORD)o->tid : 0;
 }
 
-pid_t rt_thread_tid(HANDLE thread) { return (pid_t)GetThreadId(thread); }
+RtTid rt_thread_tid(HANDLE thread) { return (RtTid)GetThreadId(thread); }
 pthread_t rt_thread_pthread(HANDLE thread) {
     if (thread == PSEUDO_THREAD) return pthread_self();
     Obj *o = obj_of(thread, H_THREAD);
@@ -410,7 +502,7 @@ BOOL DuplicateHandle(HANDLE src_process, HANDLE src, HANDLE dst_process, HANDLE 
     if (src == PSEUDO_THREAD) {   /* a real handle for the calling thread */
         Obj *o = new_obj(H_THREAD);
         o->thread = pthread_self();
-        o->tid = gettid();
+        o->tid = self_tid();
         *dst = o;
         return TRUE;
     }
@@ -421,12 +513,42 @@ BOOL DuplicateHandle(HANDLE src_process, HANDLE src, HANDLE dst_process, HANDLE 
     return TRUE;
 }
 
+#ifdef __APPLE__
+/* (macOS names, and sets the class of, only the calling thread - every caller's own) */
+static int is_self(HANDLE thread) {
+    pthread_t t = rt_thread_pthread(thread);
+    return t && pthread_equal(t, pthread_self());
+}
+
 HRESULT SetThreadDescription(HANDLE thread, PCWSTR description) {
     char text[112];
     size_t n = 0;
     for (; description[n] && n + 1 < sizeof text; n++) text[n] = description[n] < 128 ? (char)description[n] : '?';
     text[n] = 0;
-    pid_t tid = thread == PSEUDO_THREAD ? gettid() : rt_thread_tid(thread);
+    RtTid tid = rt_thread_tid(thread);
+    if (!tid) return E_INVALIDARG;
+    set_description(tid, text);
+    if (is_self(thread)) {
+        char name[64];
+        snprintf(name, sizeof name, "%s", text);
+        pthread_setname_np(name);
+    }
+    return S_OK;
+}
+
+BOOL SetThreadPriority(HANDLE thread, int priority) {
+    if (!is_self(thread)) { last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    qos_class_t qos = priority <= THREAD_PRIORITY_LOWEST ? QOS_CLASS_UTILITY
+                      : priority == THREAD_PRIORITY_BELOW_NORMAL ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE;
+    return pthread_set_qos_class_self_np(qos, 0) == 0;   /* (never setpriority: its "process" would be a thread's port) */
+}
+#else
+HRESULT SetThreadDescription(HANDLE thread, PCWSTR description) {
+    char text[112];
+    size_t n = 0;
+    for (; description[n] && n + 1 < sizeof text; n++) text[n] = description[n] < 128 ? (char)description[n] : '?';
+    text[n] = 0;
+    RtTid tid = thread == PSEUDO_THREAD ? self_tid() : rt_thread_tid(thread);
     if (!tid) return E_INVALIDARG;
     set_description(tid, text);
     char shortname[16];
@@ -436,23 +558,29 @@ HRESULT SetThreadDescription(HANDLE thread, PCWSTR description) {
 }
 
 BOOL SetThreadPriority(HANDLE thread, int priority) {
-    pid_t tid = thread == PSEUDO_THREAD ? gettid() : rt_thread_tid(thread);
+    RtTid tid = thread == PSEUDO_THREAD ? self_tid() : rt_thread_tid(thread);
     if (!tid) return FALSE;
     int nice = priority <= THREAD_PRIORITY_LOWEST ? 5 : priority == THREAD_PRIORITY_BELOW_NORMAL ? 2 : 0;
     setpriority(PRIO_PROCESS, (id_t)tid, nice);   /* (raising priority needs privileges: left as it is) */
     return TRUE;
 }
+#endif
 
 BOOL SetThreadStackGuarantee(PULONG size) { (void)size; return TRUE; }
 BOOL SwitchToThread(void) { sched_yield(); return TRUE; }
 
 void Sleep(DWORD ms) {
     if (!ms) { sched_yield(); return; }
+#ifdef __APPLE__   /* (on a critical timer, as waitable timers: runtime/macos/platform.c) */
+    sleep_until_ns(monotonic_ns() + (u64)ms * 1000000ull);
+#else
     struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L};
     while (nanosleep(&t, &t) == -1 && errno == EINTR) {}
+#endif
 }
 
 /* ---- fibers ------------------------------------------------------------------------------- */
+#ifndef __APPLE__   /* (macOS: runtime/macos/fiber.c and fiber_arm64.S) */
 typedef struct Fiber {
     void *sp;              /* the stack pointer it stopped at (while not running) */
     void *param;           /* GetFiberData */
@@ -567,8 +695,23 @@ void DeleteFiber(LPVOID fiber) {
 BOOL IsThreadAFiber(void) { return current_fiber != NULL; }
 PVOID GetFiberData(void) { return current_fiber ? current_fiber->param : NULL; }
 PVOID GetCurrentFiber(void) { return current_fiber; }
+#endif
 
 /* ---- time --------------------------------------------------------------------------------- */
+#ifdef __APPLE__
+/* The processor's counter itself (mach_absolute_time, 24 MHz on Apple silicon, a few ns a read),
+ * or its nanoseconds where its rate is not a whole number of ticks a second. */
+BOOL QueryPerformanceCounter(LARGE_INTEGER *t) {
+    t->QuadPart = (LONGLONG)(rt_uptime_hz() ? mach_absolute_time() : rt_uptime_ns());
+    return TRUE;
+}
+BOOL QueryPerformanceFrequency(LARGE_INTEGER *f) {
+    u64 hz = rt_uptime_hz();
+    f->QuadPart = (LONGLONG)(hz ? hz : 1000000000ull);
+    return TRUE;
+}
+ULONGLONG GetTickCount64(void) { return rt_uptime_ns() / 1000000; }
+#else
 BOOL QueryPerformanceCounter(LARGE_INTEGER *t) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -581,6 +724,7 @@ ULONGLONG GetTickCount64(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (ULONGLONG)ts.tv_sec * 1000 + (ULONGLONG)ts.tv_nsec / 1000000;
 }
+#endif
 DWORD GetTickCount(void) { return (DWORD)GetTickCount64(); }
 
 static void system_time(SYSTEMTIME *out, int local) {
@@ -618,6 +762,7 @@ void GetSystemTimeAsFileTime(FILETIME *t) {
 }
 
 /* ---- memory ------------------------------------------------------------------------------- */
+#ifndef __APPLE__   /* (macOS: runtime/macos/memory.c, with the write watch) */
 #define PAGE 4096ull
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct Reservation { u64 base, size; int watch; } Reservation;
@@ -745,6 +890,7 @@ SIZE_T VirtualQuery(LPCVOID address, MEMORY_BASIC_INFORMATION *info, SIZE_T leng
     info->Protect = PAGE_NOACCESS;
     return sizeof *info;
 }
+#endif
 
 void GetSystemInfo(SYSTEM_INFO *info) {
     memset(info, 0, sizeof *info);
@@ -757,6 +903,7 @@ void GetSystemInfo(SYSTEM_INFO *info) {
 }
 
 /* ---- the write watch ---------------------------------------------------------------------- */
+#ifndef __APPLE__
 #ifndef UFFD_USER_MODE_ONLY
 #define UFFD_USER_MODE_ONLY 1
 #endif
@@ -934,11 +1081,11 @@ UINT GetWriteWatch(DWORD flags, PVOID base, SIZE_T size, PVOID *addresses, ULONG
     if (!a || !count) { last_error = ERROR_INVALID_PARAMETER; return 1; }
     ULONG_PTR cap = *count, n = 0;
     if (ww_mode == WW_SCAN) {
-        struct rt_page_region vec[64];
+        struct rt_page_region vec[1024];
         u64 at = lo;
         while (at < hi && n < cap) {
             u64 end;
-            long got = scan(at, hi, flags & WRITE_WATCH_FLAG_RESET, vec, 64, cap - n, &end);
+            long got = scan(at, hi, flags & WRITE_WATCH_FLAG_RESET, vec, 1024, cap - n, &end);
             if (got < 0) { last_error = rt_win32_error(errno); return 1; }
             for (long k = 0; k < got; k++)
                 for (u64 pg = vec[k].start; pg < vec[k].end && n < cap; pg += PAGE) addresses[n++] = (void *)(uintptr_t)pg;
@@ -973,6 +1120,7 @@ UINT ResetWriteWatch(LPVOID base, SIZE_T size) {
     }
     return 0;
 }
+#endif
 
 /* ---- files -------------------------------------------------------------------------------- */
 const char *rt_unix_path(const char *path, char *buf, size_t n) {
@@ -1003,21 +1151,64 @@ HANDLE CreateFileA(LPCSTR path, DWORD access, DWORD share, void *security, DWORD
     }
     struct stat st;
     if (!fstat(fd, &st) && S_ISDIR(st.st_mode)) { close(fd); last_error = ERROR_ACCESS_DENIED; return INVALID_HANDLE_VALUE; }
+#ifdef __APPLE__
+    if (flags & FILE_FLAG_RANDOM_ACCESS) fcntl(fd, F_RDAHEAD, 0);   /* (no read-ahead: macOS's posix_fadvise) */
+#else
     if (flags & FILE_FLAG_RANDOM_ACCESS) posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
     Obj *o = new_obj(H_FILE);
     o->fd = fd;
     return o;
 }
 
-/* A read into memory the fallback write watch may have protected: retried once the pages are
- * opened (a system call writing a protected page fails with EFAULT rather than faulting). */
+#ifdef __APPLE__
+int rt_ww_storable(const void *p, size_t n);   /* (runtime/macos/memory.c) */
+
+/* The read through a host buffer, a megabyte at a time, copied into buf by stores: a store to a
+ * protected page faults, and the fault handler lets it through (rt_ww_fault), however often the
+ * renderer protects the pages again meanwhile. (Opening them first only spares those faults.) */
+static ssize_t read_bounced(int fd, void *buf, size_t n, off_t offset, int positional) {
+    size_t cap = n < (1u << 20) ? n : (1u << 20), done = 0;
+    u8 *tmp = malloc(cap);
+    if (!tmp) { errno = ENOMEM; return -1; }
+    while (done < n) {
+        size_t want = n - done < cap ? n - done : cap;
+        ssize_t r = positional ? pread(fd, tmp, want, offset + (off_t)done) : read(fd, tmp, want);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && !done) { int err = errno; free(tmp); errno = err; return -1; }
+        if (r <= 0) break;
+        rt_ww_prepare_write((u8 *)buf + done, (size_t)r);
+        memcpy((u8 *)buf + done, tmp, (size_t)r);
+        done += (size_t)r;
+        if ((size_t)r < want) break;   /* (the end of the file) */
+    }
+    free(tmp);
+    return (ssize_t)done;
+}
+#endif
+
+/* A read into memory the protecting write watch may have protected: a system call writing a
+ * protected page fails with EFAULT rather than faulting. On Linux the pages are opened and the
+ * read tried again. On macOS that is not enough: the renderer may protect them again before the
+ * call reaches them (a reset of anything sharing their 16 KiB pages), and the call then fails
+ * having filled the pages before (read() moving the file offset on by those) - so the read goes
+ * back to where it started and through a host buffer. */
 static ssize_t read_some(int fd, void *buf, size_t n, off_t offset, int positional) {
+#ifdef __APPLE__   /* (macOS: always the protecting watch) */
+    off_t start = positional ? offset : lseek(fd, 0, SEEK_CUR);
+    ssize_t r = positional ? pread(fd, buf, n, offset) : read(fd, buf, n);
+    if (r >= 0 || errno != EFAULT) return r;
+    if (!positional && start >= 0) lseek(fd, start, SEEK_SET);
+    if (!rt_ww_storable(buf, n)) { errno = EFAULT; return -1; }   /* (memory no store can go to: not the watch's doing) */
+    return read_bounced(fd, buf, n, offset, positional);
+#else
     ssize_t r = positional ? pread(fd, buf, n, offset) : read(fd, buf, n);
     if (r < 0 && errno == EFAULT && ww_mode == WW_PROTECT) {
         rt_ww_prepare_write(buf, n);
         r = positional ? pread(fd, buf, n, offset) : read(fd, buf, n);
     }
     return r;
+#endif
 }
 
 BOOL ReadFile(HANDLE h, LPVOID buffer, DWORD size, LPDWORD read_count, LPOVERLAPPED overlapped) {
@@ -1078,10 +1269,27 @@ BOOL SetEndOfFile(HANDLE h) {
     return at < 0 || ftruncate(o->fd, at) ? fail_errno() : TRUE;
 }
 
+/* To the disk itself: macOS's fsync leaves the data in the drive's cache, F_FULLFSYNC has the
+ * drive write it out (as FlushFileBuffers does on Windows); fsync where the file system has no
+ * F_FULLFSYNC. */
+static int full_fsync(int fd) {
+#ifdef __APPLE__
+    if (!fcntl(fd, F_FULLFSYNC)) return 0;
+#endif
+    return fsync(fd);
+}
+
 BOOL FlushFileBuffers(HANDLE h) {
     Obj *o = obj_of(h, H_FILE);
-    return o && !fsync(o->fd) ? TRUE : fail_errno();
+    if (!o) { last_error = ERROR_INVALID_HANDLE; return FALSE; }
+    return full_fsync(o->fd) ? fail_errno() : TRUE;
 }
+
+#ifdef __APPLE__   /* (stat's times by their Darwin names; macOS keeps a real creation time) */
+#define st_atim st_atimespec
+#define st_mtim st_mtimespec
+#define st_ctim st_birthtimespec
+#endif
 
 /* (Linux keeps no creation time: the change time stands in for it) */
 BOOL GetFileTime(HANDLE h, FILETIME *created, FILETIME *accessed, FILETIME *written) {
@@ -1125,10 +1333,67 @@ BOOL RemoveDirectoryA(LPCSTR path) {
     return rmdir(rt_unix_path(path, buf, sizeof buf)) ? fail_errno() : TRUE;
 }
 
+/* rename() without replacing what is at `b` (Windows' MoveFileEx without MOVEFILE_REPLACE_EXISTING
+ * fails there with ERROR_ALREADY_EXISTS): renameat2's RENAME_NOREPLACE on Linux, renamex_np's
+ * RENAME_EXCL on macOS. On a file system without those, a file gets its new name by link, which
+ * never replaces, then loses the old; a folder (or a file on a file system without links: FAT)
+ * is looked for first and then renamed, which another process creating `b` in between could
+ * race. A change of case only, which a case-insensitive file system sees as `b` being there
+ * already, is a rename. -1 with errno if not done. */
+static int rename_noreplace(const char *a, const char *b) {
+    struct stat sa, sb;
+#ifdef __APPLE__
+    if (!renamex_np(a, b, RENAME_EXCL)) return 0;
+    if (errno != ENOTSUP && errno != EINVAL) goto failed;
+#elif defined SYS_renameat2
+    if (!syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 1 /* RENAME_NOREPLACE */)) return 0;
+    if (errno != ENOSYS && errno != EINVAL) goto failed;
+#endif
+    if (lstat(a, &sa)) return -1;
+    if (!S_ISDIR(sa.st_mode)) {
+        if (!link(a, b)) {
+            if (!unlink(a)) return 0;
+            int err = errno;
+            unlink(b);
+            errno = err;
+            return -1;
+        }
+        if (errno == EEXIST) goto failed;
+    }
+    if (!lstat(b, &sb)) { errno = EEXIST; goto failed; }
+    return rename(a, b);
+failed:
+    if (errno == EEXIST && !strcasecmp(a, b) && !lstat(a, &sa) && !lstat(b, &sb) && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino)
+        return rename(a, b);
+    return -1;
+}
+
+/* rename() is atomic. Without MOVEFILE_REPLACE_EXISTING nothing at `to` is replaced, as on
+ * Windows. With MOVEFILE_WRITE_THROUGH the file and the folder now holding its name are flushed
+ * before it returns, so the move survives a power cut (the folder to the disk itself on macOS). A
+ * file system that cannot flush (EINVAL, ENOTSUP, ENOSYS: some network and FUSE ones, for folders)
+ * is not a failure: the move is made, without that promise. An I/O error is: FALSE, with the move
+ * made. */
+static int flushed(const char *path, int full) {   /* 0 with errno on a real failure */
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int r = full ? full_fsync(fd) : fsync(fd), err = errno;
+    close(fd);
+    errno = err;
+    return !r || err == EINVAL || err == ENOTSUP || err == ENOSYS;
+}
 BOOL MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags) {
-    (void)flags;
     char a[4096], b[4096];
-    return rename(rt_unix_path(from, a, sizeof a), rt_unix_path(to, b, sizeof b)) ? fail_errno() : TRUE;
+    rt_unix_path(from, a, sizeof a);
+    rt_unix_path(to, b, sizeof b);
+    if (flags & MOVEFILE_REPLACE_EXISTING ? rename(a, b) : rename_noreplace(a, b)) return fail_errno();
+    if (!(flags & MOVEFILE_WRITE_THROUGH)) return TRUE;
+    if (!flushed(b, 0)) return fail_errno();
+    char *slash = strrchr(b, '/');
+    if (slash == b) slash[1] = 0;
+    else if (slash) *slash = 0;
+    else snprintf(b, sizeof b, ".");
+    return flushed(b, 1) ? TRUE : fail_errno();
 }
 
 DWORD GetFileAttributesA(LPCSTR path) {
@@ -1138,20 +1403,114 @@ DWORD GetFileAttributesA(LPCSTR path) {
     return S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
 }
 
-/* Directory searches: "<dir>/<pattern>", with "." and ".." listed as Windows does. */
+BOOL GetFileAttributesExA(LPCSTR path, GET_FILEEX_INFO_LEVELS level, void *out) {
+    char buf[4096];
+    struct stat st;
+    WIN32_FILE_ATTRIBUTE_DATA *d = (WIN32_FILE_ATTRIBUTE_DATA *)out;
+    if (level != GetFileExInfoStandard || !d) { last_error = ERROR_INVALID_PARAMETER; return FALSE; }
+    if (stat(rt_unix_path(path, buf, sizeof buf), &st)) return fail_errno();
+    d->dwFileAttributes = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    d->ftCreationTime = filetime_of(st.st_ctim);
+    d->ftLastAccessTime = filetime_of(st.st_atim);
+    d->ftLastWriteTime = filetime_of(st.st_mtim);
+    d->nFileSizeHigh = S_ISDIR(st.st_mode) ? 0 : (DWORD)((u64)st.st_size >> 32);
+    d->nFileSizeLow = S_ISDIR(st.st_mode) ? 0 : (DWORD)st.st_size;
+    return TRUE;
+}
+
+/* The path made absolute against the current folder (not resolved: it need not exist). Returns
+ * the length written, or the size needed (with the terminator) when the buffer is too small. */
+DWORD GetFullPathNameA(LPCSTR path, DWORD size, LPSTR buffer, LPSTR *file_part) {
+    char in[4096], out[8192];
+    rt_unix_path(path, in, sizeof in);
+    if (in[0] == '/') snprintf(out, sizeof out, "%s", in);
+    else {
+        char cwd[4096];
+        if (!getcwd(cwd, sizeof cwd)) return (DWORD)fail_errno();
+        snprintf(out, sizeof out, "%s/%s", cwd, in);
+    }
+    size_t n = strlen(out);
+    if (n + 1 > size) return (DWORD)(n + 1);
+    memcpy(buffer, out, n + 1);
+    if (file_part) { char *s = strrchr(buffer, '/'); *file_part = s && s[1] ? s + 1 : NULL; }
+    return (DWORD)n;
+}
+
+LONG CompareFileTime(const FILETIME *a, const FILETIME *b) {
+    u64 x = (u64)a->dwHighDateTime << 32 | a->dwLowDateTime, y = (u64)b->dwHighDateTime << 32 | b->dwLowDateTime;
+    return x < y ? -1 : x > y;
+}
+
+/* Directory searches: "<dir>/<pattern>", with "." and ".." listed first, as Windows does on
+ * NTFS. The rest come in NTFS's order, not readdir's: a folder's index is sorted by the names in
+ * upper case, compared as UTF-16 code units - so "B.dll" comes before "_a.dll", and the order is
+ * the same on every disk (save listings, the order native mods load in: hle_native_mods.c). Here
+ * only a-z are made upper case (NTFS's table has the other alphabets too), and two names the
+ * same but for case, which NTFS cannot hold, come in strcmp order.
+ * The pattern matches as Windows' does for its ordinary forms, ignoring case: * any run of
+ * characters (dots too), ? one character, *.* everything. Not done: DOS's special cases ("*."
+ * for names without a dot, "a.*" also matching "a", a trailing ? matching nothing) and matches on
+ * 8.3 short names. */
+static const char *utf16_unit(const char *s, u32 *unit, u32 *low) {   /* the next code point, as one or two units */
+    const u8 *p = (const u8 *)s;
+    u32 c = p[0], n = c >= 0xF0 && c < 0xF8 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+    if (c >= 0x80 && c < 0xC0) n = 0;   /* (not UTF-8: the byte as it is) */
+    for (u32 i = 1; i <= n; i++) if ((p[i] & 0xC0) != 0x80) n = 0;
+    if (n) { c &= 0x3F >> n; for (u32 i = 1; i <= n; i++) c = c << 6 | (p[i] & 0x3F); }
+    if (c >= 'a' && c <= 'z') c -= 32;
+    *low = 0;
+    if (c >= 0x10000) { *low = 0xDC00 | (c & 0x3FF); c = 0xD800 | ((c - 0x10000) >> 10); }
+    *unit = c;
+    return s + n + 1;
+}
+static int ntfs_order(const void *x, const void *y) {
+    const char *a = *(char *const *)x, *b = *(char *const *)y;
+    while (*a && *b) {
+        u32 ua, la, ub, lb;
+        a = utf16_unit(a, &ua, &la);
+        b = utf16_unit(b, &ub, &lb);
+        if (ua != ub) return ua < ub ? -1 : 1;
+        if (la != lb) return la < lb ? -1 : 1;
+    }
+    if (*a || *b) return *a ? 1 : -1;
+    return strcmp(*(char *const *)x, *(char *const *)y);
+}
+static int win_match(const char *p, const char *s) {
+    for (;;) {
+        if (*p == '*') {
+            while (*p == '*') p++;
+            if (!*p) return 1;
+            for (; *s; s++) if (win_match(p, s)) return 1;
+            return 0;
+        }
+        if (!*s) return !*p;
+        if (*p == '?') {   /* (one character: its UTF-8 continuation bytes with it) */
+            p++;
+            for (s++; (*(const u8 *)s & 0xC0) == 0x80; s++) {}
+            continue;
+        }
+        if (!*p || tolower((u8)*p) != tolower((u8)*s)) return 0;
+        p++, s++;
+    }
+}
 static BOOL find_next(Obj *o, WIN32_FIND_DATAA *data) {
-    for (struct dirent *e; (e = readdir(o->dir));) {
-        if (fnmatch(o->pattern, e->d_name, 0)) continue;
+    while (o->next < o->nnames) {
+        const char *name = o->names[o->next++];
         memset(data, 0, sizeof *data);
-        snprintf(data->cFileName, sizeof data->cFileName, "%s", e->d_name);
+        snprintf(data->cFileName, sizeof data->cFileName, "%s", name);
         char full[2048];
-        snprintf(full, sizeof full, "%s/%s", o->dir_path, e->d_name);
+        snprintf(full, sizeof full, "%s/%s", o->dir_path, name);
         struct stat st;
         if (!stat(full, &st)) {
             data->dwFileAttributes = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
             data->nFileSizeHigh = (DWORD)((u64)st.st_size >> 32);
             data->nFileSizeLow = (DWORD)st.st_size;
+#ifdef __APPLE__
+            data->ftCreationTime = filetime_of(st.st_ctim);   /* (the birth time: above) */
+            data->ftLastWriteTime = filetime_of(st.st_mtim);
+#else
             data->ftCreationTime = data->ftLastWriteTime = filetime_of(st.st_mtim);   /* (no birth time in stat) */
+#endif
             data->ftLastAccessTime = filetime_of(st.st_atim);
         } else data->dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
         return TRUE;
@@ -1170,6 +1529,30 @@ HANDLE FindFirstFileA(LPCSTR pattern, WIN32_FIND_DATAA *data) {
     if (!strcmp(o->pattern, "*.*")) snprintf(o->pattern, sizeof o->pattern, "*");
     o->dir = opendir(o->dir_path);
     if (!o->dir) { last_error = rt_win32_error(errno) == ERROR_FILE_NOT_FOUND ? ERROR_PATH_NOT_FOUND : rt_win32_error(errno); obj_release(o); return INVALID_HANDLE_VALUE; }
+    int cap = 0, dots = 0;   /* (every name now, then the folder is closed: the search is a snapshot, sorted) */
+    for (struct dirent *e; (e = readdir(o->dir));) {
+        int dot = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..");
+        if (!win_match(o->pattern, e->d_name)) continue;
+        if (o->nnames == cap) {
+            char **more = realloc(o->names, sizeof *more * (size_t)(cap ? cap * 2 : 64));
+            if (more) { o->names = more; cap = cap ? cap * 2 : 64; }
+        }
+        char *copy = o->nnames < cap ? strdup(e->d_name) : NULL;
+        if (!copy) {   /* (no partial list: a search that missed names would look complete) */
+            obj_release(o);
+            last_error = ERROR_NOT_ENOUGH_MEMORY;
+            return INVALID_HANDLE_VALUE;
+        }
+        if (dot) {   /* ("." before "..", both before the rest) */
+            memmove(o->names + dots + 1, o->names + dots, sizeof *o->names * (size_t)(o->nnames - dots));
+            o->names[dots++] = copy;
+            if (dots == 2 && !strcmp(o->names[0], "..")) { char *t = o->names[0]; o->names[0] = o->names[1]; o->names[1] = t; }
+        } else o->names[o->nnames] = copy;
+        o->nnames++;
+    }
+    closedir(o->dir);
+    o->dir = NULL;
+    if (o->nnames > dots) qsort(o->names + dots, (size_t)(o->nnames - dots), sizeof *o->names, ntfs_order);
     if (!find_next(o, data)) { obj_release(o); last_error = ERROR_FILE_NOT_FOUND; return INVALID_HANDLE_VALUE; }
     return o;
 }
@@ -1183,7 +1566,12 @@ BOOL FindClose(HANDLE h) { return CloseHandle(h); }
 
 /* ---- the process -------------------------------------------------------------------------- */
 errno_t rand_s(unsigned int *value) {
+#ifdef __APPLE__
+    arc4random_buf(value, sizeof *value);
+    return 0;
+#else
     return getrandom(value, sizeof *value, 0) == (ssize_t)sizeof *value ? 0 : EIO;
+#endif
 }
 
 void ExitProcess(UINT code) {
@@ -1191,9 +1579,14 @@ void ExitProcess(UINT code) {
     _exit((int)code);
 }
 
+#ifdef __APPLE__   /* (the program's Mach-O header: where it is loaded) */
+HMODULE GetModuleHandleW(LPCWSTR name) { return name ? NULL : (HMODULE)&_mh_execute_header; }
+HMODULE GetModuleHandleA(LPCSTR name) { return name ? NULL : (HMODULE)&_mh_execute_header; }
+#else
 extern char __executable_start[];
 HMODULE GetModuleHandleW(LPCWSTR name) { return name ? NULL : (HMODULE)__executable_start; }
 HMODULE GetModuleHandleA(LPCSTR name) { return name ? NULL : (HMODULE)__executable_start; }
+#endif
 
 USHORT CaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash) {
     void *all[128];
@@ -1206,6 +1599,15 @@ USHORT CaptureStackBackTrace(ULONG skip, ULONG count, PVOID *frames, PULONG hash
 
 void OutputDebugStringA(LPCSTR text) { fputs(text, stderr); }
 
+#ifdef __APPLE__
+BOOL IsDebuggerPresent(void) {   /* (the kernel's flag that something traces the process) */
+    struct kinfo_proc info;
+    size_t size = sizeof info;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    memset(&info, 0, sizeof info);
+    return sysctl(mib, 4, &info, &size, NULL, 0) == 0 && (info.kp_proc.p_flag & P_TRACED) != 0;
+}
+#else
 BOOL IsDebuggerPresent(void) {
     FILE *f = fopen("/proc/self/status", "r");
     char line[256];
@@ -1215,3 +1617,4 @@ BOOL IsDebuggerPresent(void) {
     if (f) fclose(f);
     return tracer != 0;
 }
+#endif

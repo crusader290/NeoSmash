@@ -1,10 +1,10 @@
-/* Console features with no counterpart here: screenshot album, data delivery, friends,
+/* Console features with no counterpart here: the album's videos, data delivery, friends,
  * amiibo, play reports, the shop, SSL - plus the two small library
  * pieces that unexpectedly consult a service (language codes, secure random bytes).
  *
  * Everything reports "nothing there" or "not available" through the API's normal failure
- * paths, so the game behaves as a console that is offline, with no amiibo reader and an
- * empty album. */
+ * paths, so the game behaves as a console that is offline, with no amiibo reader and no
+ * videos in its album (its screenshots: hle_album.c). */
 #define _CRT_SECURE_NO_WARNINGS
 #define _CRT_RAND_S
 #include <stdio.h>
@@ -31,7 +31,9 @@ HLE(_ZN2nn8settingseqERKNS0_12LanguageCodeERKNS0_8LanguageE) { c->x[0] = ld64(c-
 HLE(_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE) { c->x[0] = ld64(c->x[1]) == language_code(ld32(c->x[0])); }
 
 /* ---- nn::crypto: the secure random source ----------------------------------------- */
+int test_fixed_random(u64 buffer, u64 size, const char *who, u64 caller);   /* (hle_fight_test.c) SSBU_FIXED_SEED */
 HLE(_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm) {
+    if (test_fixed_random(c->x[0], c->x[1], "nn::crypto::GenerateCryptographicallyRandomBytes", c->x[30] - 4)) return;
     u8 *p = P(u8, c->x[0]);
     for (u64 i = 0; i < c->x[1]; i++) {
         unsigned int r;
@@ -40,19 +42,9 @@ HLE(_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm) {
     }
 }
 
-/* ---- nn::album: an empty album; screenshots are accepted and discarded ------------- */
-HLE(_ZN2nn5album10InitializeEv) OK
-HLE(_ZN2nn5album26GetAlbumScreenshotFileListEPiPNS0_14AlbumFileEntryEi) { st32(c->x[0], 0); c->x[0] = 0; }
+/* ---- nn::album: no videos (the screenshots are hle_album.c's) ---------------------- */
 HLE(_ZN2nn5album21GetExtraMovieFileListEPiPNS0_14AlbumFileEntryEi) { st32(c->x[0], 0); c->x[0] = 0; }
-HLE(_ZN2nn5album14SaveScreenshotEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionE) OK
-HLE(_ZN2nn5album26SaveScreenshotWithUserDataEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionES2_m) OK
-HLE(_ZN2nn5album22SaveAndShareScreenshotEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionERKNS_7account3UidEPKc) OK
 HLE(_ZN2nn5album20DeleteExtraMovieFileERKNS0_14AlbumFileEntryE) OK
-HLE(_ZN2nn5album14LoadAlbumImageEPiS1_PmPvmS3_mS3_mRKNS0_14AlbumFileEntryE) FAIL
-HLE(_ZN2nn5album14LoadAlbumImageEPiS1_PvmS2_mRKNS0_14AlbumFileEntryE) FAIL
-HLE(_ZN2nn5album23LoadAlbumThumbnailImageEPiS1_PNS0_18AlbumFileAttributeEPmPvmS5_mS5_mRKNS0_14AlbumFileEntryE) FAIL
-HLE(_ZN2nn5album23LoadAlbumThumbnailImageEPiS1_PNS0_18AlbumFileAttributeEPvmS4_mRKNS0_14AlbumFileEntryE) FAIL
-HLE(_ZN2nn5album23LoadAlbumThumbnailImageEPiS1_PmPvmS3_mS3_mRKNS0_14AlbumFileEntryE) FAIL
 HLE(_ZN2nn5album20InitializeMovieMakerEPvm) FAIL
 HLE(_ZN2nn5album25PrecheckToStartMovieMakerEm) FAIL
 HLE(_ZN2nn5album20OpenAlbumMovieStreamEPNS0_17MovieStreamHandleERKNS0_14AlbumFileEntryE) FAIL
@@ -80,13 +72,15 @@ HLE(_ZN2nn4bcat17DeliveryCacheFileD1Ev) NOTHING
 HLE(_ZN2nn7friends10InitializeEv) NOTHING
 /* The notification queue: its event exists (the game polls it) but nothing ever arrives. */
 static u64 notification_event(Cpu *c) {
-    static u64 event;
+    static u64 event;   /* (published once it is made: another thread may take it and use it) */
     static const u8 zero[0x80];
-    if (!event) {
-        event = rt_guest_copy(zero, sizeof zero);
-        rt_callsym(c, "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb", 3, event, 0, 0);
+    u64 e = __atomic_load_n(&event, __ATOMIC_ACQUIRE);
+    if (!e) {
+        e = rt_guest_copy(zero, sizeof zero);
+        rt_callsym(c, "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb", 3, e, 0, 0);
+        __atomic_store_n(&event, e, __ATOMIC_RELEASE);
     }
-    return event;
+    return e;
 }
 HLE(_ZN2nn7friends17NotificationQueue10InitializeERKNS_7account3UidE) { notification_event(c); c->x[0] = 0; }
 HLE(_ZN2nn7friends17NotificationQueue14GetSystemEventEv) { c->x[0] = notification_event(c); }

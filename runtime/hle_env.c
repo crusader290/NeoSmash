@@ -12,6 +12,10 @@
 
 #include "host.h"
 #include "net.h"
+#include "display.h"      /* (display_ini_path) */
+#include "fight_test.h"   /* (FIXED_TIME) */
+#include "language.h"
+#include "settings.h"
 
 #define CREATE_SYSTEM_EVENT "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb"
 #define SIGNAL_SYSTEM_EVENT "_ZN2nn2os17SignalSystemEventEPNS0_15SystemEventTypeE"
@@ -27,11 +31,57 @@ HLE(_ZN2nn2oe10InitializeEv) {
 HLE(_ZN2nn2oe16GetOperationModeEv) { c->x[0] = 1; }                 /* docked: TV output */
 HLE(_ZN2nn2oe20GetCurrentFocusStateEv) { c->x[0] = 1; }             /* in focus */
 HLE(_ZN2nn2oe25TryPopNotificationMessageEPj) { c->x[0] = 0; }       /* no messages */
-HLE(_ZN2nn2oe18GetDesiredLanguageEv) {                             /* a LanguageCode, by value */
-    u64 code = 0;
-    memcpy(&code, "en-US", 5);
-    c->x[0] = code;
+/* The game's language: SSBU_LANGUAGE, else display.ini's language (the settings menu writes it;
+ * auto or missing: the system's), else the system's display language - Windows' user interface
+ * language (not its regional format), or LANG / LC_ALL elsewhere. Asked once; logged once. */
+static u64 desired_code;
+static const char *chosen_language;   /* the pick when SSBU_LANGUAGE or display.ini named a language the game has */
+static BOOL CALLBACK find_language(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    char name[96] = "", from[32] = "SSBU_LANGUAGE";
+    const char *env = getenv("SSBU_LANGUAGE");
+    int chosen = 1;
+    if (env && *env && _stricmp(env, "auto")) snprintf(name, sizeof name, "%s", env);
+    else if (settings_ini_get(display_ini_path(), NULL, "language", name, sizeof name) && name[0] && _stricmp(name, "auto"))
+        snprintf(from, sizeof from, "display.ini");
+    else {
+        chosen = 0;
+        name[0] = 0;
+        snprintf(from, sizeof from, "the system");
+#ifdef _WIN32
+        wchar_t list[256];
+        ULONG count = 0, size = sizeof list / sizeof *list;
+        if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, list, &size) && count > 0)
+            WideCharToMultiByte(CP_UTF8, 0, list, -1, name, sizeof name, NULL, NULL);
+#else
+        const char *l = getenv("LC_ALL");
+        if (!l || !*l) l = getenv("LANG");
+        if (l) snprintf(name, sizeof name, "%s", l);
+#endif
+    }
+    const char *pick = language_pick(name);
+    u64 v = 0;
+    memcpy(&v, pick, strlen(pick));
+    fprintf(stderr, "[env] the game's language: %s (from %s, \"%s\")\n", pick, from, name);
+    if (chosen && language_known(name)) chosen_language = pick;   /* (a typo is not a choice: the save keeps its own) */
+    desired_code = v;
+    return TRUE;
 }
+/* (asked by the game's thread and by the save's reader: worked out once, InitOnce) */
+static u64 desired_language(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, find_language, NULL, NULL);
+    return desired_code;
+}
+/* (hle_fs.c) The text language the game's system save should hold: the one the player chose
+ * (SSBU_LANGUAGE, or display.ini's language when it is not auto), as the save keeps it
+ * (language.h); -1 when none was chosen, and the save's own stays (as on the console). */
+int save_language_wanted(const char **code) {
+    desired_language();
+    if (code) *code = chosen_language;
+    return chosen_language ? language_save_value(chosen_language) : -1;
+}
+HLE(_ZN2nn2oe18GetDesiredLanguageEv) { c->x[0] = desired_language(); }   /* a LanguageCode, by value */
 HLE(_ZN2nn2oe25GetProgramTotalActiveTimeEv) { c->x[0] = rt_now_ns(); }
 HLE(_ZN2nn2oe24GetExpectedVolumeBalanceEPfS1_) { *P(f32, c->x[0]) = 1.0f; *P(f32, c->x[1]) = 1.0f; }
 HLE(_ZN2nn2oe28RequestToRelaunchApplicationEv) { rt_fatal("the game asked to be relaunched"); }
@@ -65,10 +115,13 @@ static void steady_point(u64 out) {   /* SteadyClockTimePoint: { s64 seconds; Uu
 
 /* CalendarTime { s16 year; s8 month, day, hour, minute, second; } and
  * CalendarAdditionalInfo { s32 day of week; s32 day of year; char zone[8]; s32 dst; s32 utc offset; } */
+int rb_net_fixed_clock(void);
 static void calendar(u64 out, u64 info, i64 posix) {
     time_t t = (time_t)posix;
     struct tm lt;
-    localtime_s(&lt, &t);
+    int utc = rb_net_fixed_clock();   /* (FIXCLOCK below: no time zone, the same calendar on every PC) */
+    if (utc) gmtime_s(&lt, &t);
+    else localtime_s(&lt, &t);
     st16(out, (u16)(lt.tm_year + 1900));
     st8(out + 2, (u8)(lt.tm_mon + 1)); st8(out + 3, (u8)lt.tm_mday);
     st8(out + 4, (u8)lt.tm_hour); st8(out + 5, (u8)lt.tm_min); st8(out + 6, (u8)lt.tm_sec); st8(out + 7, 0);
@@ -80,16 +133,30 @@ static void calendar(u64 out, u64 info, i64 posix) {
         st32(info + 4, (u32)lt.tm_yday);
         memcpy(P(void, info + 8), "LOCAL", 5);
         st32(info + 16, lt.tm_isdst > 0);
-        st32(info + 20, (u32)(-offset + (lt.tm_isdst > 0 ? 3600 : 0)));
+        st32(info + 20, utc ? 0u : (u32)(-offset + (lt.tm_isdst > 0 ? 3600 : 0)));
     }
 }
 
 HLE(_ZN2nn4time10InitializeEv) { c->x[0] = 0; }
 HLE(_ZN2nn4time8FinalizeEv) { c->x[0] = 0; }
 HLE(_ZN2nn4time13IsInitializedEv) { c->x[0] = 1; }
-HLE(_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE) { st64(c->x[0], (u64)time(NULL)); c->x[0] = 0; }
-HLE(_ZN2nn4time26StandardNetworkSystemClock14GetCurrentTimeEPNS0_9PosixTimeE) { st64(c->x[0], (u64)time(NULL)); c->x[0] = 0; }
-HLE(_ZN2nn4time19StandardSteadyClock3nowEv) { steady_point(c->x[8]); }   /* 24-byte result: returned through x8 */
+int test_fixed_clock(u64 lr);   /* (hle_fight_test.c) SSBU_FIXED_SEED: a clock read that seeds a generator */
+/* (#181, SSBU Arena 7587eca's idea) FIXCLOCK: while this game is paired with others for online rollback
+ * (hle_rb_core.c rb_net_fixed_clock), every game reads the same time of day, in UTC: the real clock and time zone
+ * enter the simulation (Smashville's time of day: hour, minute, day), so two PCs with other clocks or zones went out
+ * of sync on that stage. SSBU_RB_FIXCLOCK=0: the real clock, as before. */
+int rb_net_fixed_clock(void);
+#define NET_FIXED_TIME (FIXED_TIME + 50400ull)   /* (a day's afternoon, the same on every PC) */
+static u64 time_now(Cpu *c) {
+    if (test_fixed_clock(c->x[30])) return FIXED_TIME;
+    return rb_net_fixed_clock() ? NET_FIXED_TIME : (u64)time(NULL);
+}
+HLE(_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE) { st64(c->x[0], time_now(c)); c->x[0] = 0; }
+HLE(_ZN2nn4time26StandardNetworkSystemClock14GetCurrentTimeEPNS0_9PosixTimeE) { st64(c->x[0], time_now(c)); c->x[0] = 0; }
+/* The std::chrono-style clock: its time_point is the seconds alone, an 8-byte value returned in x0
+ * (the SDK keeps the whole SteadyClockTimePoint in its own frame). Callers leave x8 as it was, so
+ * writing a point there overwrote whatever x8 pointed at (the Spirit Board's data: a crash). */
+HLE(_ZN2nn4time19StandardSteadyClock3nowEv) { c->x[0] = (u64)steady_seconds(); }
 HLE(_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE) {
     calendar(c->x[0], c->x[1], (i64)ld64(c->x[2]));
     c->x[0] = 0;
@@ -113,7 +180,7 @@ HLE(_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeE) {   /* (c
  * network times, their calendar forms, a steady time point and the location name. */
 HLE(_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_) {
     u64 s = c->x[0];
-    i64 now = (i64)time(NULL), steady = steady_seconds();
+    i64 now = rb_net_fixed_clock() ? (i64)NET_FIXED_TIME : (i64)time(NULL), steady = steady_seconds();   /* (FIXCLOCK) */
     memset(P(void, s), 0, 0xD0);
     for (u64 ctx = s; ctx <= s + 0x20; ctx += 0x20) {
         st64(ctx, (u64)(now - steady));
@@ -223,6 +290,13 @@ HLE(_ZN2nn7account16LoadProfileImageEPmPvmRKNS0_3UidE) { st64(c->x[0], 0); c->x[
  * configured the user has one, named by the netplay id, and its id token - which only the NEX
  * server of tools/nex reads - carries that id and the player's name. Offline there is none. */
 static u64 nsa_id(void) { u64 id = USER[0] ^ USER[1]; return id ? id : 1; }
+/* (net_discord.c: the key of its signed requests to the lobby's GSP pages, tools/nex/board.py) the NSA id as the token
+ * writes it; 0 offline */
+int account_nsa_hex(char out[17]) {
+    if (!net_configured()) { out[0] = 0; return 0; }
+    snprintf(out, 17, "%016llx", (unsigned long long)nsa_id());
+    return 1;
+}
 HLE(_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE) { st8(c->x[0], net_configured() != 0); c->x[0] = 0; }
 HLE(_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE) { c->x[0] = net_configured() ? 0 : R_UNAVAILABLE; }
 HLE(_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE) {
@@ -312,13 +386,47 @@ HLE(_ZN2nn3pdm30QueryApplicationPlayStatisticsEPNS0_25ApplicationPlayStatisticsE
 HLE(_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_) { memcpy(P(void, c->x[0]), P(void, c->x[1]), 256); c->x[0] = 0; }
 
 /* ---- errors ---------------------------------------------------------------------- */
+/* The console's error viewer shows "Error Code: 2MMM-DDDD" in a dialog, and the game waits until the
+ * player closes it. Here: a message box over the game's window (Windows; elsewhere the log only),
+ * the game waiting the same way. Not in test runs (SSBU_SEQ, SSBU_HEADLESS) or with SSBU_ERROR_DIALOG=0,
+ * and at most 3 a run: a game that keeps failing (a network gone) is not a wall of boxes. */
+void watchdog_pause(int on);   /* debug_watchdog.c */
+void *gfx_window_handle(void);
+void menu_toast(const char *text);   /* gpu_menu.h */
+static void error_dialog(u32 category, u32 number) {
+    /* (2306: the game's online service - most often its login at the start, when the lobby's game server does not
+     * answer. Players saw "Error Code: 2306-0103" as a box over the game at every start while offline play went on
+     * fine (#195, a player's report 2026-11-11): a message at the bottom of the picture instead, the game not held.) */
+    if (category == 2306) {
+        char t[160];
+        snprintf(t, sizeof t, "Online: the game server didn't answer (error %04u-%04u). Offline play works; online, check online_server.txt.",
+                 category, number);
+        menu_toast(t);
+        return;
+    }
+#ifdef _WIN32
+    static LONG shown;
+    const char *off = getenv("SSBU_ERROR_DIALOG"), *headless = getenv("SSBU_HEADLESS");
+    if ((off && off[0] == '0') || getenv("SSBU_SEQ") || (headless && headless[0] == '1')) return;
+    if (InterlockedIncrement(&shown) > 3) return;
+    wchar_t text[200];
+    _snwprintf(text, 200, L"Error Code: %04u-%04u\n\nAn error has occurred.", category, number);
+    watchdog_pause(1);   /* (the game waits for the dialog: no frames meanwhile) */
+    MessageBoxW((HWND)gfx_window_handle(), text, L"Error", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    watchdog_pause(0);
+#else
+    (void)category; (void)number;
+#endif
+}
 HLE(_ZN2nn3err9ShowErrorENS0_9ErrorCodeE) {   /* ErrorCode { u32 category; u32 number } in x0 */
     fprintf(stderr, "[game] error shown: %04u-%04u\n", (u32)(c->x[0] & 0xFFFFFFFF), (u32)(c->x[0] >> 32));
     if (net_log() > 1) rt_backtrace();
+    error_dialog((u32)(c->x[0] & 0xFFFFFFFF), (u32)(c->x[0] >> 32));
 }
 HLE(_ZN2nn3err9ShowErrorENS_6ResultE) {
     fprintf(stderr, "[game] error shown: result %#x (module %u, description %u)\n", (u32)c->x[0],
             (u32)c->x[0] & 0x1FF, ((u32)c->x[0] >> 9) & 0x1FFF);
+    error_dialog(2000 + ((u32)c->x[0] & 0x1FF), ((u32)c->x[0] >> 9) & 0x1FFF);
 }
 HLE(_ZN2nn4diag6detail9AbortImplEPKcS3_S3_i) {
     rt_fatal("the game aborted: %s in %s (%s:%d)", c->x[0] ? P(char, c->x[0]) : "?", c->x[1] ? P(char, c->x[1]) : "?",

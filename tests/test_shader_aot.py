@@ -1,7 +1,9 @@
 """tools/shader_aot.py's scan of data.arc for GPU programs. Made-up containers; no game files."""
+import os
+import importlib.util
+import runpy
 from pathlib import Path
 import sys
-import struct
 import types
 import unittest
 from unittest import mock
@@ -11,98 +13,19 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import shader_aot  # noqa: E402
 
 
-class HeaderTests(unittest.TestCase):
-    @staticmethod
-    def header(pixel=True, flags=0):
-        data = bytearray(0x50)
-        first = (2 if pixel else 1) | (3 << 5) | ((5 if pixel else 1) << 10) | (3 << 17)
-        struct.pack_into('<I', data, 0, first)
-        struct.pack_into('<I', data, 0x4C, flags)
-        return data
-
-    def test_pixel_output_flags_are_valid(self):
-        for flags in range(4):
-            self.assertTrue(shader_aot.is_program_header(self.header(flags=flags)))
-
-    def test_common_reserved_bits_are_rejected_in_both_stages(self):
-        for pixel in (False, True):
-            for word, mask in [(0, 0x01E00000), (3, 0xF0000000), (4, 0x00F00000), (5, 0x00FFFC0F)]:
-                for bit in range(32):
-                    if not mask >> bit & 1:
-                        continue
-                    data = self.header(pixel=pixel)
-                    value = struct.unpack_from('<I', data, word * 4)[0]
-                    struct.pack_into('<I', data, word * 4, value | 1 << bit)
-                    self.assertFalse(shader_aot.is_program_header(data), (pixel, word, bit))
-
-    def test_maxwell_bit25_remains_accepted(self):
-        data = self.header(pixel=False)
-        first = struct.unpack_from('<I', data)[0]
-        struct.pack_into('<I', data, 0, first | 1 << 25)
-        self.assertTrue(shader_aot.is_program_header(data))
-
-    def test_exhaustive_alignment_finds_unusual_container_offset(self):
-        data = bytes(16) + self.header() + bytes(256)
-        arc = types.SimpleNamespace(read=lambda *_: data)
-        entries = [('eff', (0, len(data), len(data), 0))]
-        normal, _ = shader_aot.find_programs(arc, entries=entries)
-        exhaustive, _ = shader_aot.find_programs(arc, entries=entries, all_alignments=True)
-        self.assertEqual(len(normal), 0)
-        self.assertEqual(len(exhaustive), 1)
-
-    def test_byte_audit_finds_unaligned_program_and_minimum_tail(self):
-        data = b'x' + self.header(pixel=False) + bytes(16)
-        arc = types.SimpleNamespace(read=lambda *_: data)
-        entries = [('unknown', (0, len(data), len(data), 0))]
-        normal, _ = shader_aot.find_programs(arc, entries=entries, all_alignments=True)
-        audit, _ = shader_aot.find_programs(arc, entries=entries, byte_alignments=True)
-        self.assertEqual(len(normal), 0)
-        self.assertEqual(len(audit), 1)
-        self.assertEqual(audit[0][1], data[1:])
-
-    def test_byte_audit_still_rejects_stage_and_reserved_fields(self):
-        for pixel in (False, True):
-            data = self.header(pixel=pixel) + bytes(32)
-            for offset in (1, 7, 16):
-                arc = types.SimpleNamespace(read=lambda *_: bytes(offset) + data)
-                entries = [('unknown', (0, len(data) + offset, len(data) + offset, 0))]
-                found, _ = shader_aot.find_programs(arc, entries=entries, byte_alignments=True)
-                self.assertEqual(len(found), 1)
-            bad = bytearray(data)
-            struct.pack_into('<I', bad, 12, 0xf0000000)
-            arc = types.SimpleNamespace(read=lambda *_: bad)
-            found, _ = shader_aot.find_programs(arc, entries=[('unknown', (0, len(bad), len(bad), 0))], byte_alignments=True)
-            self.assertEqual(found, [])
-
-    def test_each_reserved_pixel_bit_is_rejected(self):
-        for bit in range(2, 32):
-            self.assertFalse(shader_aot.is_program_header(self.header(flags=1 << bit)))
-
-    def test_vertex_has_a_different_output_layout(self):
-        self.assertTrue(shader_aot.is_program_header(self.header(pixel=False, flags=0xFFFFFFFF)))
-
-    def test_truncated_or_mismatched_headers_are_rejected(self):
-        self.assertFalse(shader_aot.is_program_header(self.header()[:-1]))
-        data = self.header()
-        data[1] ^= 1 << 2   # pixel SPH type with a non-pixel shader stage
-        self.assertFalse(shader_aot.is_program_header(data))
-        self.assertFalse(shader_aot.is_program_header(self.header(), -1))
-
-    def test_header_at_container_offset(self):
-        self.assertTrue(shader_aot.is_program_header(b'padding' + self.header(), 7))
-
-    def test_false_match_does_not_split_a_shader_or_add_a_pair(self):
-        valid = self.header()
-        invalid = self.header(flags=0xFDA66441)
-        data = bytes(valid) + bytes(0x100 - len(valid)) + bytes(invalid) + bytes(0x100)
-        arc = types.SimpleNamespace(read=lambda off, n: data)
-        stats = {}
-        with mock.patch.object(shader_aot, 'containers', lambda a: [('nushdb', (0, len(data), len(data), 0))]):
-            programs, unread = shader_aot.find_programs(arc, stats)
-        self.assertEqual(unread, 0)
-        self.assertEqual(len(programs), 1)
-        self.assertEqual(programs[0][1], data)
-        self.assertEqual(stats, {'invalid_headers': 1})
+@unittest.skipUnless(importlib.util.find_spec('zstandard'), 'needs the zstandard fallback package')
+class ZstdFallbackTests(unittest.TestCase):
+    def test_complete_and_every_truncated_frame(self):
+        import zstandard
+        # Force the pre-3.14 path even on CI's Python with compression.zstd.
+        with mock.patch.dict(sys.modules, {'compression': None, 'compression.zstd': None}):
+            decompress = runpy.run_path(str(ROOT / 'tools/shader_aot.py'))['zstd_decompress']
+        original = b'synthetic shader container, with no game data'
+        frame = zstandard.ZstdCompressor().compress(original)
+        self.assertEqual(decompress(frame), original)
+        for end in range(len(frame)):
+            with self.subTest(bytes=end), self.assertRaises(zstandard.ZstdError):
+                decompress(frame[:end])
 
 
 class EmptyFilesTests(unittest.TestCase):
@@ -123,25 +46,196 @@ class EmptyFilesTests(unittest.TestCase):
         self.assertEqual(programs, [])
 
 
-class RegionalContainersTests(unittest.TestCase):
-    def test_archive_audit_includes_unknown_file_extensions(self):
-        archive = types.SimpleNamespace(
-            t=struct.pack('<4Q', 0, shader_aot.A.hash40('unlisted'), 0, 0),
-            tab={'paths': (0, 32, 1)}, regions=1,
-            _entry=lambda table, *_: (0, 0) if table == 'info_indices' else (0, 0, 7, 0),
-            _data=lambda index: (123, 16, 16, 0))
-        self.assertEqual(shader_aot.containers(archive), [])
-        self.assertEqual(len(shader_aot.containers(archive, all_files=True)), 1)
+class ReadErrorTests(unittest.TestCase):
+    """A Steam Deck tester's SD card failed a read (EIO) part-way through data.arc: Prepare Shaders
+    stopped with a traceback. Now the file is tried again, else left out."""
 
-    def test_all_regions_and_shared_data_deduplication(self):
-        archive = types.SimpleNamespace(
-            t=struct.pack('<4Q', 0, shader_aot.A.hash40('eff'), 0, 0),
-            tab={'paths': (0, 32, 1)}, regions=3,
-            _entry=lambda table, *_: (0, 0) if table == 'info_indices' else (0, 0, 7, 0x8000),
-            _data=lambda index: (100 if index in (7, 9) else 200, 16, 16, 0))
-        self.assertEqual(len(shader_aot.containers(archive)), 1)
-        regions = shader_aot.containers(archive, all_regions=True)
-        self.assertEqual([where[0] for _, where in regions], [100, 200])
+    def arc(self, bad, fail_times=99):
+        tries = {}
+
+        def read(off, n):
+            tries[off] = tries.get(off, 0) + 1
+            if off in bad and tries[off] <= fail_times:
+                raise OSError(5, 'Input/output error', '/media/card/base.romfs')
+            return b''
+        return types.SimpleNamespace(read=read), tries
+
+    def scan(self, arc, offsets):
+        found = [('eff', (off, 8, 8, 0)) for off in offsets]
+        errors = []
+        with mock.patch.object(shader_aot, 'containers', lambda a: found):
+            programs, unread = shader_aot.find_programs(arc, errors, pause=0)
+        return unread, errors
+
+    def test_an_unreadable_file_is_left_out(self):
+        arc, tries = self.arc({200})
+        unread, errors = self.scan(arc, [100, 200, 300])
+        self.assertEqual(unread, 1)
+        self.assertEqual(tries, {100: 1, 200: shader_aot.READ_TRIES, 300: 1})
+        self.assertEqual([e.filename for e in errors], ['/media/card/base.romfs'])
+        text = shader_aot.read_error_text(errors, '/somewhere')
+        self.assertIn('Input/output error, in /media/card/base.romfs', text)
+        self.assertNotIn('copy OpenSmash made', text)
+
+    def test_a_second_try_can_read_it(self):
+        arc, tries = self.arc({200}, fail_times=1)
+        unread, errors = self.scan(arc, [100, 200, 300])
+        self.assertEqual((unread, errors), (0, []))
+        self.assertEqual(tries[200], 2)
+
+    def test_a_disk_that_stops_answering(self):
+        offsets = list(range(0, 100 * 50, 100))
+        arc, tries = self.arc(set(offsets[5:]))
+        with self.assertRaises(shader_aot.DiskGone):
+            self.scan(arc, offsets)
+        self.assertEqual(len(tries), 5 + shader_aot.READ_GIVE_UP)   # (stopped there, not after all 50)
+
+    def test_a_copy_of_its_own(self):
+        tree = str(ROOT)
+        e = OSError(5, 'Input/output error', str(ROOT / 'dump' / 'modules' / 'base.romfs'))
+        self.assertIn('copy OpenSmash made', shader_aot.read_error_text([e], tree))
+
+
+VS_WORD = 1 | 3 << 5 | 1 << 10 | 3 << 17   # a vertex program's first word (is_header's)
+PS_WORD = 2 | 3 << 5 | 5 << 10 | 3 << 17   # a pixel program's
+MRT, KILLS = 1 << 14, 1 << 15              # (flags most pixel programs have in that word)
+
+
+def blob_with(size, programs):
+    """size zero bytes with each (offset, first word) put in."""
+    data = bytearray(size)
+    for at, word in programs:
+        data[at:at + 4] = word.to_bytes(4, 'little')
+    return bytes(data)
+
+
+class ScanTests(unittest.TestCase):
+    """Where programs are looked for. In 11.0.0 the scan missed half of the shader databases'
+    programs (they start 8 bytes past a 16-byte boundary), every program built into the game's
+    executable, and with the first two bytes looked for, every pixel program with flags."""
+
+    def scan(self, ext, data):
+        arc = types.SimpleNamespace(read=lambda off, n: data[:n])
+        with mock.patch.object(shader_aot, 'containers', lambda a: [(ext, (0, len(data), len(data), 0))]):
+            programs, unread = shader_aot.find_programs(arc)
+        return [(stage, len(blob)) for stage, blob, _pairs in programs]
+
+    def test_databases_on_8_byte_boundaries(self):
+        data = blob_with(0x400, [(0x10, VS_WORD), (0x108, PS_WORD | MRT), (0x204, VS_WORD)])
+        self.assertEqual(self.scan('nushdb', data), [(0, 0xF8), (1, 0x2F8)])   # (not the one 4 bytes off)
+
+    def test_effects_on_256_byte_boundaries_and_0x30(self):
+        data = blob_with(0x400, [(0x30, VS_WORD), (0x130, PS_WORD | KILLS), (0x140, PS_WORD)])
+        self.assertEqual(self.scan('eff', data), [(0, 0x100), (1, 0x2D0)])
+
+    def test_every_header_word_is_looked_at(self):
+        for word in range(1 << 16):
+            word |= 3 << 17
+            if shader_aot.is_header(word):
+                self.assertTrue(shader_aot.HEADER_START.match(word.to_bytes(4, 'little')), hex(word))
+
+    def test_programs_in_the_executables(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            modules = Path(d) / 'dump' / 'modules'
+            modules.mkdir(parents=True)
+            (modules / 'main.reloc.bin').write_bytes(blob_with(0x300, [(0x50, VS_WORD), (0x130, PS_WORD | MRT | KILLS), (0x208, VS_WORD)]))
+            paths = shader_aot.module_images(d)
+            self.assertEqual([Path(p).name for p in paths], ['main.reloc.bin'])
+            arc = types.SimpleNamespace(read=lambda off, n: b'')
+            with mock.patch.object(shader_aot, 'containers', lambda a: []):
+                programs, _ = shader_aot.find_programs(arc, modules=paths)
+        self.assertEqual([(stage, len(blob), sorted(pairs)) for stage, blob, pairs in programs], [(0, 0xE0, []), (1, 0x1D0, [0])])
+
+
+class WarmShadersTests(unittest.TestCase):
+    """Prepare Shaders' last step on Linux draws the cache through DXVK (build-linux/ssbu). On Windows
+    the game draws it for AMD's driver itself, when it closes."""
+
+    def warm(self, exists=True, rewarm=False, code=0):
+        proc = mock.Mock()
+        proc.stdout = iter(["[warm] drawing\n", "a line the console does not need\n"])
+        proc.wait.return_value = code
+        popen = mock.Mock(return_value=proc)
+        with mock.patch.object(shader_aot, 'LINUX', True), \
+             mock.patch.object(shader_aot.os.path, 'isfile', return_value=exists), \
+             mock.patch.object(shader_aot, '_POPEN_PRIORITY', {}), \
+             mock.patch.object(shader_aot.subprocess, 'Popen', popen), \
+             mock.patch('builtins.print') as printed:
+            ok = shader_aot.warm_shaders('/a/cache', rewarm)
+        return ok, popen, printed
+
+    def printed(self, printed):
+        return ' '.join(str(call.args[0]) for call in printed.call_args_list)
+
+    def test_linux_uses_the_linux_program(self):
+        ok, popen, printed = self.warm()
+        self.assertTrue(ok)
+        self.assertEqual(popen.call_args.args[0],
+                         [os.path.join(str(ROOT), 'build-linux', 'ssbu'), '--warm-shaders', '/a/cache'])
+        self.assertIn('DXVK/Vulkan', self.printed(printed))
+
+    def test_rewarm_is_passed_to_the_pass(self):
+        _ok, popen, _printed = self.warm(rewarm=True)
+        self.assertEqual(popen.call_args.args[0][-1], 'rewarm')
+
+    def test_a_missing_program_is_reported_not_started(self):
+        ok, popen, printed = self.warm(exists=False)
+        self.assertFalse(ok)
+        popen.assert_not_called()
+        self.assertIn('skipped', self.printed(printed))
+
+    def test_a_failed_pass_keeps_the_cache(self):
+        ok, _popen, printed = self.warm(code=1)
+        self.assertFalse(ok)
+        self.assertIn('not warmed', self.printed(printed))
+
+
+class RomfsImageReadErrorTests(unittest.TestCase):
+    def test_the_error_names_its_file(self):
+        import nca
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / 'base.bin'
+            src.write_bytes(bytes(64))
+            layers = Path(d) / 'layers.bin'
+            nca.write_layers(str(layers), 64, [(0, 0, 0)])
+            cfg = Path(d) / 'romfs.cfg'
+            cfg.write_text(f'layered\n{layers}\n{src}\n')
+            image = nca.RomfsImage(str(cfg))
+            self.assertEqual(image.read(8, 8), bytes(8))
+            broken = mock.Mock()
+            broken.read.side_effect = OSError(5, 'Input/output error')
+            real, image.sources[0] = image.sources[0], broken
+            with self.assertRaises(OSError) as caught:
+                image.read(8, 8)
+            self.assertEqual((caught.exception.errno, caught.exception.filename), (5, str(src)))
+            real.close()
+
+
+class DriverWarmTests(unittest.TestCase):
+    """After Prepare Shaders, the game exe's --warm-shaders pass starts in the background (AMD's driver compiles at a
+    shader's first draw): with the cache, "auto" for the card, at idle priority, in the repository."""
+
+    def test_starts_the_game_exe_with_auto(self):
+        with mock.patch.object(shader_aot, 'LINUX', False), mock.patch.object(shader_aot.os.path, 'exists', lambda p: True), \
+                mock.patch.dict(shader_aot.os.environ, {}, clear=False), mock.patch.object(shader_aot.subprocess, 'Popen') as popen:
+            shader_aot.os.environ.pop('SSBU_SHADER_WARM', None)
+            p = shader_aot.start_driver_warm('C:/tree/dump/shadercache', game='C:/repo/build/ssbu.exe')
+        self.assertIs(p, popen.return_value)
+        args, kw = popen.call_args
+        self.assertEqual(args[0], ['C:/repo/build/ssbu.exe', '--warm-shaders', 'C:/tree/dump/shadercache', 'auto'])
+        self.assertEqual(kw['cwd'], shader_aot.ROOT)
+
+    def test_nothing_without_the_exe_on_linux_or_when_turned_off(self):
+        with mock.patch.object(shader_aot.subprocess, 'Popen') as popen:
+            with mock.patch.object(shader_aot, 'LINUX', True):
+                self.assertIsNone(shader_aot.start_driver_warm('c'))
+            with mock.patch.object(shader_aot, 'LINUX', False), mock.patch.object(shader_aot.os.path, 'exists', lambda p: False):
+                self.assertIsNone(shader_aot.start_driver_warm('c'))
+            with mock.patch.object(shader_aot, 'LINUX', False), mock.patch.dict(shader_aot.os.environ, {'SSBU_SHADER_WARM': '0'}):
+                self.assertIsNone(shader_aot.start_driver_warm('c', game='x'))
+        popen.assert_not_called()
 
 
 if __name__ == '__main__':

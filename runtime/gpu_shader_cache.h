@@ -3,39 +3,33 @@
  *
  * A file is "<dir>/v<version>_<vs|ps|cs>_<program hash>_<vs outputs>_<jump tables' hash>.dxbc".
  * The ahead-of-time compiler dates its files 2001-01-01 until the game first uses them (the
- * renderer then dates them now): the start's prewarm makes only shaders the game has used. */
+ * renderer then dates them now): the start's prewarm makes only shaders the game has used.
+ *
+ * The Metal renderer (macOS) keeps MSL source under the same key, named apart so that the two
+ * never mix: "<dir>/m<MSL version>_<vs|ps|cs>_<...the same...>.metal" (shader_cache_file_msl),
+ * dated the same way. There is no fxc there: the D3D part below is left out. */
 #pragma once
 #include <stdio.h>
 #include <string.h>
+#ifndef __APPLE__
 #include <d3dcompiler.h>
+#endif
 
 #include "gpu_shader.h"
 
 /* Bump when the translator changes what it generates: older files are then ignored. */
 #define SHADER_CACHE_VERSION 10
+/* DXBC files' version: the translator's, and the Direct3D 11 HLSL dialect's own revision
+ * (bump the last digits for a change to D3D11 HLSL alone, so SPIR-V and MSL keep their caches).
+ * 1001: VERTEX_FETCH_COMPACT (gpu_shader.c). 1002: clustered-light vertex programs at fxc's optimisation level 0 (shader_cache_compile). */
+#define SHADER_CACHE_DXBC_VERSION (SHADER_CACHE_VERSION * 100 + 2)
+/* MSL files' version: the translator's, and the MSL dialect's own revision (bump the last
+ * digits for a change to MSL alone). */
+#define SHADER_CACHE_MSL_VERSION (SHADER_CACHE_VERSION * 100 + 3)
 #define SHADER_CACHE_UNPLAYED 0x01C07385C89DC000ull   /* FILETIME 2001-01-01 */
 #define SHADER_CACHE_PLAYED   0x01C1925741648000ull   /* written after 2002-01-01: the game used it */
-
-/* SPH v3: type/stage must agree, and the pixel output word has only sample-mask/depth
- * flags. The other 30 bits are reserved (NVIDIA's Shader Program Header specification).
- * Archive scans can otherwise mistake compressed/texture data for shader programs. */
-static inline int shader_program_header_valid(const u8 *program, u32 size) {
-    if (size < 0x50) return 0;
-    u32 first, last;
-    memcpy(&first, program, sizeof first);
-    memcpy(&last, program + 0x4C, sizeof last);
-    u32 type = first & 31, version = (first >> 5) & 31, stage = (first >> 10) & 15, sass = (first >> 17) & 15;
-    if (version != 3 || sass != 3) return 0;
-    u32 word3, word4, word5;
-    memcpy(&word3, program + 12, sizeof word3);
-    memcpy(&word4, program + 16, sizeof word4);
-    memcpy(&word5, program + 20, sizeof word5);
-    /* Common words / ImapSystemValuesA reserved fields. Bit 25 is used by
-     * valid Maxwell programs in the game and must remain accepted. */
-    if ((first & 0x01E00000u) || (word3 & 0xF0000000u) ||
-        (word4 & 0x00F00000u) || (word5 & 0x00FFFC0Fu)) return 0;
-    return type == 1 && stage == 1 ? 1 : type == 2 && stage == 5 && !(last & 0xFFFFFFFCu);
-}
+#define SHADER_CACHE_UNPLAYED_UNIX 978307200ll        /* the same two, as Unix times */
+#define SHADER_CACHE_PLAYED_UNIX   1009843200ll
 
 /* FNV-1a over a program's bytes (a vertex or pixel program: its header and code). */
 static inline u64 shader_program_hash(const u8 *p, u32 size) {
@@ -44,24 +38,93 @@ static inline u64 shader_program_hash(const u8 *p, u32 size) {
     return h;
 }
 
+/* The hash a program's cache files are named by: shader_program_hash's (and a compute
+ * program's group size), mixed with a salt for the few programs whose translation takes the
+ * render scale into account (shader_uses_pixels), and another for those with SSY/PBK stacks,
+ * translated without them since (shader_uses_stacks), so that their files from before are not
+ * used. Every other program keeps its files. */
+#define SHADER_SCALE_SALT 0x7273636C30303031ull   /* "rscl0001" */
+#define SHADER_STACK_SALT 0x7374636B30303031ull   /* "stck0001" */
+static inline u64 shader_cache_hash(u64 hash, const u8 *program, u32 size, int stage) {
+    if (shader_uses_pixels(program, size, stage)) hash = (hash ^ SHADER_SCALE_SALT) * 1099511628211ull;
+    if (shader_uses_stacks(program, size)) hash = (hash ^ SHADER_STACK_SALT) * 1099511628211ull;
+    return hash;
+}
+
 static inline void shader_cache_file(char *out, size_t n, const char *dir, int stage, u64 hash, u32 vs_outputs, u64 table_hash) {
-    snprintf(out, n, "%s/v%u_%s_%016llx_%08x_%016llx.dxbc", dir, SHADER_CACHE_VERSION,
+    snprintf(out, n, "%s/v%u_%s_%016llx_%08x_%016llx.dxbc", dir, SHADER_CACHE_DXBC_VERSION,
              stage == SHADER_VERTEX ? "vs" : stage == SHADER_PIXEL ? "ps" : "cs", (unsigned long long)hash, vs_outputs,
              (unsigned long long)table_hash);
 }
 
+/* The Vulkan back end's SPIR-V made by glslang from the HLSL (gpu_spirv.h's spirv_from_hlsl), under
+ * the same key: "<dir>/g<version>.<library>_<vs|ps|cs>_<...the same...>.spv". Its version: the
+ * translator's, and the glslang dialect's own revision (bump the last digits for a change to it
+ * alone). `library` is what made the SPIR-V (gpu_spirv.h's spirv_glslang_version: the shim's
+ * revision and glslang's version, in hex), so that another ssbu_glslang.dll - a newer glslang, a
+ * changed shim - never reads this one's files: it makes its own. */
+#define SHADER_CACHE_SPV_VERSION (SHADER_CACHE_VERSION * 100 + 2)
+/* The SPIR-V of the exact-f32tof16 translation (gpu_shader.h shader_exact_f16: AMD cards, #353) is another, under
+ * names of its own: version SHADER_CACHE_SPV_VERSION + this. Every other card's names stay as they are. */
+#define SHADER_CACHE_SPV_EXACT_F16 50
+static inline void shader_cache_file_spv_v(char *out, size_t n, const char *dir, unsigned version, int stage, u64 hash, u32 vs_outputs,
+                                           u64 table_hash, unsigned library) {
+    snprintf(out, n, "%s/g%u.%08x_%s_%016llx_%08x_%016llx.spv", dir, version, library,
+             stage == SHADER_VERTEX ? "vs" : stage == SHADER_PIXEL ? "ps" : "cs", (unsigned long long)hash, vs_outputs,
+             (unsigned long long)table_hash);
+}
+static inline void shader_cache_file_spv(char *out, size_t n, const char *dir, int stage, u64 hash, u32 vs_outputs, u64 table_hash,
+                                         unsigned library) {
+    shader_cache_file_spv_v(out, n, dir, SHADER_CACHE_SPV_VERSION, stage, hash, vs_outputs, table_hash, library);
+}
+
+static inline void shader_cache_file_msl(char *out, size_t n, const char *dir, int stage, u64 hash, u32 vs_outputs, u64 table_hash) {
+    snprintf(out, n, "%s/m%u_%s_%016llx_%08x_%016llx.metal", dir, SHADER_CACHE_MSL_VERSION,
+             stage == SHADER_VERTEX ? "vs" : stage == SHADER_PIXEL ? "ps" : "cs", (unsigned long long)hash, vs_outputs,
+             (unsigned long long)table_hash);
+}
+
+#ifdef __APPLE__
+#include <sys/stat.h>
+#include <sys/time.h>
+
+/* (macOS) A file's date: written after 2002 (the game used it), or not. */
+static inline int shader_cache_played(const char *path) {
+    struct stat st;
+    return !stat(path, &st) && (long long)st.st_mtime >= SHADER_CACHE_PLAYED_UNIX;
+}
+
+/* A file the ahead-of-time translator wrote, now used by the game: dated now. */
+static inline void shader_cache_touch(const char *path) {
+    struct stat st;
+    if (!stat(path, &st) && (long long)st.st_mtime < SHADER_CACHE_PLAYED_UNIX) utimes(path, NULL);
+}
+
+/* How the ahead-of-time translator dates what it writes: 2001-01-01, not yet used. */
+static inline int shader_cache_unplayed(const char *path) {
+    struct timeval t[2] = {{(time_t)SHADER_CACHE_UNPLAYED_UNIX, 0}, {(time_t)SHADER_CACHE_UNPLAYED_UNIX, 0}};
+    return utimes(path, t);
+}
+#else
 /* fxc as the renderer runs it: dispatch-loop programs ("npc_") without fxc's optimiser (they
- * compile much faster, and the driver optimises the bytecode anyway); any other program again
- * without it when the optimiser fails (it has internal errors on some). */
+ * compile much faster, and the driver optimises the bytecode anyway). Not the vertex programs with
+ * the clustered point-light loop (light grid cb15, lights cb14): with D3DCOMPILE_SKIP_OPTIMIZATION
+ * their light colour comes out wrong (the Battlefield pond turns purple), so those are compiled at
+ * optimisation level 0. Any other program, or one that fails at these levels, again without the
+ * optimiser (it has internal errors on some). */
 static inline HRESULT shader_cache_compile(const char *hlsl, const char *name, int stage, ID3DBlob **code, ID3DBlob **errors) {
     const char *target = stage == SHADER_VERTEX ? "vs_5_0" : stage == SHADER_PIXEL ? "ps_5_0" : "cs_5_0";
-    UINT flags = strstr(hlsl, "npc_") ? D3DCOMPILE_SKIP_OPTIMIZATION : D3DCOMPILE_OPTIMIZATION_LEVEL1;
+    UINT flags = !strstr(hlsl, "npc_") ? D3DCOMPILE_OPTIMIZATION_LEVEL1
+               : stage == SHADER_VERTEX && strstr(hlsl, "cb14.Load") && strstr(hlsl, "cb15.Load") ? D3DCOMPILE_OPTIMIZATION_LEVEL0
+               : D3DCOMPILE_SKIP_OPTIMIZATION;
     *code = *errors = NULL;
     HRESULT hr = D3DCompile(hlsl, strlen(hlsl), name, NULL, NULL, "main", target, flags, 0, code, errors);
     if (FAILED(hr) && flags != D3DCOMPILE_SKIP_OPTIMIZATION) {
+        if (flags == D3DCOMPILE_OPTIMIZATION_LEVEL0) fprintf(stderr, "[shader] %s: fxc failed at level 0, compiled without the optimiser\n", name);
         if (*errors) (*errors)->lpVtbl->Release(*errors);
         *errors = NULL;
         hr = D3DCompile(hlsl, strlen(hlsl), name, NULL, NULL, "main", target, D3DCOMPILE_SKIP_OPTIMIZATION, 0, code, errors);
     }
     return hr;
 }
+#endif

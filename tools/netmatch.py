@@ -58,14 +58,10 @@ def game_env(who, relay, out, seconds, prepared):
         "SSBU_DATA_ROOT": str(data), "SSBU_INPUT_RELATIVE": "1", "SSBU_LOG_STATS": "1", "SSBU_FRAME_TIMES": "1",
         "SSBU_CAPTURE": f"{out}-{who.lower()}", "SSBU_CAPTURE_EVERY": "3", "SSBU_CAPTURE_MAX": str(seconds // 3 + 1),
         "SSBU_SHADER_CACHE": str(ROOT / "dump/shadercache"), "SSBU_WATCHDOG": "0",
-        "DXVK_CONFIG_FILE": str(ROOT / "tools/effects-dxvk.conf"), "DXVK_LOG_PATH": str(Path(out).parent),
+        "DXVK_LOG_PATH": str(Path(out).parent),
     })
-    if not prepared:   # (no start-up shader preparation: menu timing stays as scripted)
+    if not prepared:   # (no start-up shader prewarm: menu timing stays as scripted)
         env["SSBU_SHADER_PREWARM"] = "0"
-    else:   # the launchers' startup preparation (tools/play_setup.bat)
-        env.update({"SSBU_EFFECT_MANIFEST": str(ROOT / "dump/effect_profiles/startup-selected/shaders.txt"),
-                    "SSBU_EFFECT_WAIT_SECONDS": "600", "SSBU_COMPOSED_REUSE": "1", "SSBU_COMPUTE_RESIDENT_EAGER": "1",
-                    "SSBU_COMPILE_DEVICE": "0", "SSBU_D3D_DRIVER_THREADS": "0"})
     for name in ("SSBU_NET_HOST", "SSBU_NET_ROOM", "SSBU_NET_DIRECT", "SSBU_NET_BIND"):
         env.pop(name, None)
     return env
@@ -77,7 +73,7 @@ def main():
     ap.add_argument("--seconds", type=int, default=300, help="Alpha's run time (Bravo's is 40 s less)")
     ap.add_argument("--lobby", help="host:port of a lobby to use instead of one here")
     ap.add_argument("--port", type=int, default=39511)
-    ap.add_argument("--prepared", action="store_true", help="with the launchers' shader preparation")
+    ap.add_argument("--prepared", action="store_true", help="with the game's start-up shader prewarm (its default)")
     ap.add_argument("--exe", default=str(ROOT / "build/ssbu.exe"))
     ap.add_argument("--steam-test", action="store_true", help="through the Steam bridge's UDP test mode")
     ap.add_argument("--env", action="append", default=[], metavar="NAME=VALUE", help="more environment for both games")

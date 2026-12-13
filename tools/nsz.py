@@ -1,184 +1,208 @@
-"""NSZ to NSP: the NCAs of a compressed package (.nsz) made whole again, checked against their names.
+#!/usr/bin/env python3
+"""Compressed packages (.nsz) made plain (.nsp) again, so the other tools can read them.
 
-An .nsz is an .nsp whose large NCAs are stored as NCZ: the NCA's first 0x4000 bytes as they are
-(its header), a table of the NCA's sections with the key and counter of each, then the rest of the
-NCA decrypted and compressed with zstd - one stream, or blocks ("NCZBLOCK"). This decompresses
-each, encrypts its sections again (AES-128-CTR; counter: the section's upper 8 bytes, then the
-NCA offset / 16), and writes an .nsp with the same files in the same order. An NCA's name is the
-first half of its SHA-256, so every NCA rebuilt is checked byte for byte; a mismatch stops it.
+Usage:
+  nsz.py <package.nsz> <out.nsp>
 
-    python tools/nsz.py <in.nsz> <out.nsp>
+An .nsz is a PFS0 (as an .nsp) whose .ncz entries are NCAs with their body compressed: the first
+0x4000 bytes are the NCA header as it is, then 'NCZSECTN' (the sections: offset, size, crypto
+type, key, counter), then one zstd stream or 'NCZBLOCK' (blocks of 2^exp bytes, each zstd or
+stored), holding the decrypted body from 0x4000 on. The NCA is rebuilt by decompressing and
+encrypting each section again (AES-128-CTR for crypto types 3 and 4: the counter is the section's
+upper 8 bytes and the offset / 16). No keys are needed: the section keys travel in the NCZ header.
+Other entries (tickets, certificates, .cnmt) are copied.
 
-Needs zstandard and pycryptodomex (requirements.txt). No keys: the NCZ carries what it needs.
+tools/gamefiles.py takes an .nsz in a game folder through plain_nsp: the plain copy is made once
+in dump/nsz/ (several GB, minutes), and made again only when the .nsz changes.
+(Ported from ssbu-recomp's tools/extract/nsz_to_nsp.py.)
 """
-import argparse
 import hashlib
-import io
 import os
-from pathlib import Path
+import re
 import struct
 import sys
-import time
 
 from Cryptodome.Cipher import AES
-import zstandard
+from Cryptodome.Util import Counter
 
-HEADER = 0x4000
+try:
+    from compression.zstd import ZstdDecompressor, decompress as zstd_decompress   # Python 3.14
+except ImportError:                                                                  # 3.10 to 3.13
+    import zstandard
+
+    def zstd_decompress(data):
+        return zstandard.ZstdDecompressor().decompressobj().decompress(data)
+
+    class ZstdDecompressor:   # (only what ncz_to_nca uses: decompress() of the stream piece by piece)
+        def __init__(self):
+            self._d = zstandard.ZstdDecompressor().decompressobj()
+
+        def decompress(self, data):
+            return self._d.decompress(data)
+
+def _log(line):   # (stderr: gamefiles.py --json keeps stdout for its answer)
+    print(line, file=sys.stderr, flush=True)
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CACHE = os.path.join(ROOT, "dump", "nsz")
 CHUNK = 16 << 20
 
 
-def pfs0_entries(f):
-    """[(name, offset in the file, size)] of a PFS0 package."""
+def pfs0(f):
+    """[(name, absolute offset, size)] of a PFS0's entries."""
     f.seek(0)
-    head = f.read(16)
-    if head[:4] != b"PFS0":
-        raise SystemExit("not an NSP/NSZ (no PFS0 header)")
-    count, strsize = struct.unpack_from("<II", head, 4)
-    table = [struct.unpack("<QQII", f.read(24)) for _ in range(count)]
+    magic, count, strsize, _ = struct.unpack("<4sIII", f.read(16))
+    if magic != b"PFS0":
+        raise ValueError("not a PFS0 package")
+    ents = [struct.unpack("<QQII", f.read(24)) for _ in range(count)]
     strings = f.read(strsize)
-    data = 16 + 24 * count + strsize
-    return [(strings[n:strings.index(b"\0", n)].decode("utf-8"), data + off, size) for off, size, n, _ in table]
+    base = 16 + 24 * count + strsize
+    return [(strings[n:strings.index(b"\0", n)].decode(), base + o, s) for o, s, n, _ in ents]
 
 
-class Bounded(io.RawIOBase):
-    """The bytes [start, end) of a file, read as a file of their own (a package entry: a zstd
-    reader reading across frames must not run on into the next entry)."""
-
-    def __init__(self, f, start, end):
-        self.f, self.at, self.end = f, start, end
-
-    def readable(self):
-        return True
-
-    def readinto(self, buf):
-        n = min(len(buf), self.end - self.at)
-        if n <= 0:
-            return 0
-        self.f.seek(self.at)
-        data = self.f.read(n)
-        buf[:len(data)] = data
-        self.at += len(data)
-        return len(data)
+def encrypt(secs, off, data):
+    """The decrypted bytes of the NCA at off (0x4000 or more), encrypted where a section says so."""
+    out = bytearray(data)
+    for s_off, s_size, crypto, key, ctr in secs:
+        lo, hi = max(off, s_off), min(off + len(data), s_off + s_size)
+        if lo >= hi or crypto not in (3, 4):
+            continue
+        a = lo & ~0xF                          # (CTR works in 16-byte steps)
+        pad = lo - a
+        c = Counter.new(64, prefix=ctr[:8], initial_value=a >> 4)
+        enc = AES.new(key, AES.MODE_CTR, counter=c).encrypt(bytes(pad) + bytes(out[lo - off:hi - off]))
+        out[lo - off:hi - off] = enc[pad:]
+    return bytes(out)
 
 
-class Sections:
-    """The NCZ section table: encrypts plain NCA bytes at their NCA offset."""
+class _Hashed:
+    """A file written through, with the SHA-256 of what was written."""
+    def __init__(self, f):
+        self.f, self.sha = f, hashlib.sha256()
 
-    def __init__(self, entries):
-        self.entries = sorted(entries)   # (offset, size, crypto type, key, counter)
-
-    def encrypt(self, at, data):
-        out = bytearray(data)
-        end = at + len(data)
-        for offset, size, kind, key, counter in self.entries:
-            lo, hi = max(at, offset), min(end, offset + size)
-            if lo >= hi or kind not in (3, 4):   # 1: plain; 3: CTR; 4: BKTR (CTR, its own counter)
-                continue
-            skip = lo & 15
-            cipher = AES.new(key, AES.MODE_CTR, nonce=counter[:8], initial_value=lo >> 4)
-            piece = cipher.encrypt(bytes(skip) + bytes(out[lo - at:hi - at]))[skip:]
-            out[lo - at:hi - at] = piece
-        return bytes(out)
+    def write(self, data):
+        self.sha.update(data)
+        return self.f.write(data)
 
 
-def plain_body(f, start, end):
-    """The decompressed NCA after its header, from an NCZ entry whose section table ends at
-    `start` and which ends at `end`."""
-    f.seek(start)
-    if f.read(8) == b"NCZBLOCK":
-        version, kind, _unused, exponent, count = struct.unpack("<BBBBI", f.read(8))
-        total = struct.unpack("<Q", f.read(8))[0]
-        sizes = struct.unpack(f"<{count}I", f.read(4 * count))
-        block = 1 << exponent
-        left = total
-        dctx = zstandard.ZstdDecompressor()
-        for size in sizes:
-            want = min(block, left)
-            raw = f.read(size)
-            yield dctx.decompress(raw, max_output_size=want) if size < want else raw
-            left -= want
-        return
-    reader = zstandard.ZstdDecompressor().stream_reader(Bounded(f, start, end), read_across_frames=True)
-    while True:
-        piece = reader.read(CHUNK)
-        if not piece:
-            return
-        yield piece
+def ncz_to_nca(src, start, size, dst):
+    """The NCA of the NCZ at src[start:start+size], written to dst; its size."""
+    src.seek(start)
+    dst.write(src.read(0x4000))
+    magic, n = struct.unpack("<8sQ", src.read(16))
+    if magic != b"NCZSECTN":
+        raise ValueError("no NCZSECTN after the NCA header")
+    secs = []
+    for _ in range(n):
+        o, s, crypto, _pad = struct.unpack("<QQQQ", src.read(32))
+        secs.append((o, s, crypto, src.read(16), src.read(16)))
+    pos = src.tell()
+    off = 0x4000
+    if src.read(8) == b"NCZBLOCK":
+        _ver, _typ, _u, exp, nblk, total = struct.unpack("<BBBBIQ", src.read(16))
+        sizes = struct.unpack("<%dI" % nblk, src.read(4 * nblk))
+        bsize = 1 << exp
+        for i, cs in enumerate(sizes):
+            raw = src.read(cs)
+            want = min(bsize, 0x4000 + total - off) if i == nblk - 1 else bsize
+            data = raw if cs >= want else zstd_decompress(raw)
+            dst.write(encrypt(secs, off, data))
+            off += len(data)
+    else:
+        src.seek(pos)
+        left = start + size - pos
+        d = ZstdDecompressor()
+        while left > 0:
+            piece = src.read(min(CHUNK, left))
+            if not piece:
+                break
+            left -= len(piece)
+            data = d.decompress(piece)
+            if data:
+                dst.write(encrypt(secs, off, data))
+                off += len(data)
+    return off
 
 
-def write_nca(f, offset, size, out, name):
-    """One NCZ entry of the package as its NCA, into `out`; returns its SHA-256."""
-    sha = hashlib.sha256()
-    f.seek(offset)
-    header = f.read(HEADER)
-    if f.read(8) != b"NCZSECTN":
-        raise SystemExit(f"{name}: not an NCZ (no section table)")
-    count = struct.unpack("<Q", f.read(8))[0]
-    sections = Sections([(o, s, k, key, ctr) for o, s, k, _pad, key, ctr in
-                         (struct.unpack("<QQQQ16s16s", f.read(64)) for _ in range(count))])
-    out.write(header)
-    sha.update(header)
-    at = HEADER
-    for piece in plain_body(f, f.tell(), offset + size):
-        piece = sections.encrypt(at, piece)
-        out.write(piece)
-        sha.update(piece)
-        at += len(piece)
-    return sha, at
+def convert(src_path, out_path, log=_log):
+    """A plain .nsp of the .nsz at src_path, at out_path (written as out_path.partial first)."""
+    tmp = out_path + ".body"
+    out_ents = []
+    with open(src_path, "rb") as src, open(tmp, "wb") as body:
+        for name, off, size in pfs0(src):
+            at = body.tell()
+            if name.lower().endswith(".ncz"):
+                hashed = _Hashed(body)
+                n = ncz_to_nca(src, off, size, hashed)
+                name = name[:-4] + ".nca"
+                # (an NCA's name is the first half of its SHA-256: a rebuilt one that does not match is not the
+                # game's - a damaged .nsz or a bug here - and is not built from)
+                stem = name[:-4].split(".")[0]
+                if re.fullmatch(r"[0-9a-fA-F]{32}", stem) and hashed.sha.hexdigest()[:32] != stem.lower():
+                    body.close()
+                    os.remove(tmp)
+                    raise ValueError("%s rebuilt from %s does not match its name (SHA-256 %s): the .nsz is damaged"
+                                     % (name, os.path.basename(src_path), hashed.sha.hexdigest()[:32]))
+            else:
+                src.seek(off)
+                left = size
+                while left:
+                    b = src.read(min(CHUNK, left))
+                    body.write(b)
+                    left -= len(b)
+                n = size
+            out_ents.append((name, at, n))
+            log("    %-48s %14s bytes" % (name, format(n, ",")))
+    strings = b"".join(n.encode() + b"\0" for n, _, _ in out_ents)
+    strings += b"\0" * ((-(16 + 24 * len(out_ents) + len(strings))) % 0x20)
+    name_off, table = 0, b""
+    for n, at, size in out_ents:
+        table += struct.pack("<QQII", at, size, name_off, 0)
+        name_off += len(n) + 1
+    partial = out_path + ".partial"
+    with open(partial, "wb") as out, open(tmp, "rb") as body:
+        out.write(struct.pack("<4sIII", b"PFS0", len(out_ents), len(strings), 0) + table + strings)
+        while True:
+            b = body.read(CHUNK)
+            if not b:
+                break
+            out.write(b)
+    os.remove(tmp)
+    os.replace(partial, out_path)
 
 
-def convert(src, dst):
-    start = time.monotonic()
-    with open(src, "rb") as f:
-        entries = pfs0_entries(f)
-        names = [n[:-4] + ".nca" if n.endswith(".ncz") else n for n, _, _ in entries]
-        # The output's header first, with sizes filled in once the NCAs are rebuilt.
-        strings = b"".join(n.encode("utf-8") + b"\0" for n in names)
-        strings += bytes((-(16 + 24 * len(names) + len(strings))) % 0x20)
-        data0 = 16 + 24 * len(names) + len(strings)
-        partial = Path(str(dst) + ".partial")
-        sizes = []
-        with open(partial, "wb") as out:
-            out.write(bytes(data0))
-            for (name, offset, size), new in zip(entries, names):
-                if name.endswith(".ncz"):
-                    print(f"  {new}: decompressing {size / 2**30:.2f} GB", flush=True)
-                    sha, written = write_nca(f, offset, size, out, name)
-                    if sha.hexdigest()[:32] != new[:32]:
-                        raise SystemExit(f"{new}: rebuilt NCA does not match its name (SHA-256 {sha.hexdigest()[:32]})")
-                    print(f"  {new}: {written / 2**30:.2f} GB, SHA-256 matches its name", flush=True)
-                    sizes.append(written)
-                else:   # (stored as it is: an NCA among them is checked against its name too)
-                    f.seek(offset)
-                    left, sha = size, hashlib.sha256()
-                    while left:
-                        piece = f.read(min(CHUNK, left))
-                        out.write(piece)
-                        sha.update(piece)
-                        left -= len(piece)
-                    if new.endswith(".nca") and sha.hexdigest()[:32] != new[:32]:
-                        raise SystemExit(f"{new}: stored NCA does not match its name")
-                    sizes.append(size)
-            out.seek(0)
-            out.write(b"PFS0" + struct.pack("<III", len(names), len(strings), 0))
-            at, name_at = 0, 0
-            for n, size in zip(names, sizes):
-                out.write(struct.pack("<QQII", at, size, name_at, 0))
-                at += size
-                name_at += len(n.encode("utf-8")) + 1
-            out.write(strings)
-        os.replace(partial, dst)
-    print(f"{dst}: {len(names)} files in {time.monotonic() - start:.0f} s")
+def _stamp(path):
+    st = os.stat(path)
+    return "%d %d" % (st.st_size, int(st.st_mtime))
+
+
+def plain_nsp(nsz_path, cache=CACHE, log=_log):
+    """The plain .nsp for an .nsz: dump/nsz/<name>.nsp, made now unless it is there from this
+    very .nsz (its size and time, in <name>.nsp.src)."""
+    os.makedirs(cache, exist_ok=True)
+    out = os.path.join(cache, os.path.splitext(os.path.basename(nsz_path))[0] + ".nsp")
+    stamp = out + ".src"
+    want = _stamp(nsz_path)
+    try:
+        with open(stamp, encoding="utf-8") as f:
+            if f.read().strip() == want and os.path.isfile(out):
+                return out
+    except OSError:
+        pass
+    log("  %s: compressed (.nsz); making a plain copy in dump\\nsz (once, a few minutes)" % os.path.basename(nsz_path))
+    convert(nsz_path, out, log)
+    with open(stamp, "w", encoding="utf-8") as f:
+        f.write(want + "\n")
+    return out
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("nsz")
-    ap.add_argument("nsp")
-    a = ap.parse_args()
-    if os.path.exists(a.nsp):
-        raise SystemExit(f"{a.nsp} exists already")
-    convert(a.nsz, a.nsp)
+    if len(sys.argv) != 3:
+        print(__doc__)
+        return 1
+    convert(sys.argv[1], sys.argv[2])
+    print("written %s" % sys.argv[2])
     return 0
 
 

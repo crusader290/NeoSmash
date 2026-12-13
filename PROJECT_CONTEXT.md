@@ -1,4 +1,13 @@
-# NeoSmash / NeoSmash handoff context
+# NeoSmash handoff context
+
+> **2026-12-13: OpenSmash-Ultimate merged in** (its `main` to 2026-12-11; [README.md](README.md)). Its shader system
+> (Prepare Shaders' ahead-of-time compile and driver warm pass, the start's prewarm within a memory budget, the
+> Vulkan renderer by default) replaced NeoSmash's: `--native-warm`, `tools/warm_native_cache.py`,
+> `tools/play_setup.bat`, container preparation and the startup shader list are gone. Everything below about
+> those is history from before the merge. NeoSmash keeps its Steam netplay, `.bat` launchers with the game-version
+> picker, faster module loads, 180 Hz display pacing and `.nsz` checks. The project is now GPL-3.0-or-later.
+> The merged build has **not** been built or played on Windows yet: build it (`Build NeoSmash.bat`, or
+> `OpenSmash.exe`), run `Prepare Shaders.bat` once, and check offline, Steam and online play.
 
 Updated 2026-10-21 (Australia/Brisbane). Read this before changing the renderer.
 

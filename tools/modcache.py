@@ -1,58 +1,32 @@
-"""What game version trees share: NRO load addresses, compiled module build dirs, and the
-check that every module's imports resolve. Used by tools/recomp.py.
+"""What tools/recomp.py keeps between builds: NRO load addresses, the stamp that says a module's
+build dir is current, and the check that every module's imports resolve.
 
-A tree is the port's own folder or a game version's folder laid out like it (dump/, build/,
-save/: tools/install_version.py). Versions share much of their code: sdk and subsdk0 are the
-same from 11.0.0 to 13.0.5, and fighter modules (NROs) can be the same between nearby updates.
-A module is known by its build id, and its generated C and objects depend only on its bytes,
-its load address and the tools, so a module another tree already built is reused as it is.
-
-NRO load addresses (registry): <port>/module_bases.txt, "<build id> <name> <base> <end>",
-shared by every tree, so a module keeps one address in every version. It starts as every
-tree's dump/nro/bases.txt (the per-tree record, which stays the authority for that tree). A
-new module goes past every module of every tree, so that no version's module is in another's
-way later; once the space for NROs is used up, it takes any free slots of its own tree.
+NRO load addresses: dump/nro/bases.txt, "<name> <base> <end> <build id>", one row per fighter
+module (NRO) the game has, each placed for good (place) so that rebuilding never moves one.
 Modules must not share a 16 MB dispatch slot (runtime/host.c SLOT_SHIFT), and NROs live
 between subsdk/sdk's slots and the heap: [0x7200000000, 0x7400000000), 512 slots.
 
 Module build dirs: each holds a stamp, module.txt: "<build id> <base> <name> <tools
-fingerprint>", written once its C is generated and compiled. A tree that lacks a module's dir
-takes the files of another tree's dir for the same build id and base: hard links when the
-volume allows (instant, no space), else copies, with their times, so objects stay up to date.
-recomp.py replaces a file rather than writing into it (write_if_changed, compile_dir), so a
-tree never changes another's files through a link. With the same tools fingerprint (the
-generator's sources and the runtime's native-function set) the C is not generated again.
+fingerprint>", written once its C is generated and compiled (by a build that compiles it
+elsewhere - Linux, macOS: recomp.py all --generate-only - once it is generated). With the same
+build id, base and tools fingerprint (the generator's sources and the runtime's native-function
+set) the C is not generated again. recomp.py replaces a file rather than writing into it
+(write_if_changed, compile_dir): a file can be a hard link that an earlier OpenSmash, which
+shared build dirs between game versions, made to another folder's.
 """
+import ast
 import hashlib
 import os
 import re
-import shutil
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(TOOLS)
-REGISTRY = os.path.join(ROOT, "module_bases.txt")
 NRO_BASE, NRO_LIMIT, SLOT = 0x7200000000, 0x7400000000, 0x1000000
-FIXED = ("main", "subsdk0", "sdk")
 # the sources whose output is the generated C (a change in any of them generates it again)
-GENERATOR = ("recomp.py", "lift.py", "lift_simd.py", "a64.py", "funcs.py", "eh.py", "nso.py")
-
-
-def trees():
-    """The port's own folder, then every folder in it laid out like it (with a dump/)."""
-    out = [ROOT]
-    for n in sorted(os.listdir(ROOT)):
-        p = os.path.join(ROOT, n)
-        if n not in ("dump", "build") and os.path.isdir(os.path.join(p, "dump")):
-            out.append(p)
-    return out
-
-
-def same_path(a, b):
-    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+GENERATOR = ("recomp.py", "lift.py", "lift_simd.py", "a64.py", "funcs.py", "eh.py", "nso.py", "regcache.py", "plugin_eh.py")
 
 
 def replace_file(path, text):
-    """Write a file as a new one (never through a link another tree shares)."""
+    """Write a file as a new one (never through a hard link to another folder's)."""
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
@@ -61,74 +35,118 @@ def replace_file(path, text):
 
 # ---- NRO load addresses -------------------------------------------------------------
 def read_bases(path):
-    """[name, base, end, build id] rows of a tree's dump/nro/bases.txt."""
+    """[name, base, end, build id] rows of dump/nro/bases.txt."""
     if not os.path.exists(path):
         return []
     with open(path) as f:
         return [l.split() for l in f if len(l.split()) == 4]
 
 
-def registry():
-    """build id -> (name, base, end) of every NRO any tree has placed."""
-    reg = {}
-    if os.path.exists(REGISTRY):
-        with open(REGISTRY) as f:
-            for line in f:
-                p = line.split()
-                if len(p) == 4 and not line.startswith("#"):
-                    reg[p[0]] = (p[1], int(p[2], 16), int(p[3], 16))
-    added = False
-    for t in trees():
-        for name, base, end, bid in read_bases(os.path.join(t, "dump", "nro", "bases.txt")):
-            if bid not in reg:
-                reg[bid] = (name, int(base, 16), int(end, 16))
-                added = True
-    if added or not os.path.exists(REGISTRY):
-        write_registry(reg)
-    return reg
-
-
-def write_registry(reg):
-    rows = sorted(reg.items(), key=lambda kv: (kv[1][1], kv[0]))
-    replace_file(REGISTRY, "# NRO load addresses by build id, shared by every game version tree (tools/modcache.py):\n"
-                 "# <build id> <name> <base> <end>\n"
-                 + "".join(f"{bid} {n} {b:x} {e:x}\n" for bid, (n, b, e) in rows))
-
-
 def slots(base, end):
     return set(range(base // SLOT, (end - 1) // SLOT + 1))
 
 
-def place(build_id, name, size, rows):
-    """(name, base, reused) for a new NRO in a tree whose NROs are `rows` (bases.txt rows):
-    the address it has in the other trees if it is free here, else a new one."""
-    reg = registry()
+def place(name, size, rows):
+    """The base for a new NRO among this folder's NROs (`rows`: bases.txt rows): past all of
+    them, else the first free slots."""
     used = set()
     for r in rows:
         used |= slots(int(r[1], 16), int(r[2], 16))
-    known = reg.get(build_id)
-    if known and not slots(known[1], known[1] + size) & used:
-        return known[0], known[1], True
-    top = max([NRO_BASE] + [e for _n, _b, e in reg.values()] + [int(r[2], 16) for r in rows])
+    top = max([NRO_BASE] + [int(r[2], 16) for r in rows])
     base = (top + SLOT - 1) // SLOT * SLOT
-    if base + size > NRO_LIMIT:   # the shared space is used up: any slots this tree has free
+    if base + size > NRO_LIMIT:
         base = next((b for b in range(NRO_BASE, NRO_LIMIT - size + 1, SLOT) if not slots(b, b + size) & used), None)
         if base is None:
-            raise SystemExit(f"no room left for {name} ({size:,} bytes) among this tree's modules")
-    if not known:
-        reg[build_id] = (name, base, base + size)
-        write_registry(reg)
-    return name, base, False
+            raise SystemExit(f"no room left for {name} ({size:,} bytes) among the game's modules")
+    return base
 
 
 # ---- module build dirs ---------------------------------------------------------------
-def fingerprint(extra):
+# (SSBU_GEN_FINGERPRINT, on unless 0) The generator's sources are fingerprinted by what they do, not by their bytes:
+# their syntax tree without comments, docstrings, layout and print()s that call nothing, and recomp.py's without the
+# functions below, which compile and link what is generated and never write any of it (tests/test_gen_fingerprint.py
+# checks that nothing the generator runs reaches them). An edit to recomp.py's link step, or to a comment or a
+# message in lift.py, then no longer writes all 106 modules' C again (10 to 25 minutes of an update on a fast PC:
+# v0.5.0 to v0.5.1 changed only link()). A stamp written under the fingerprint by the bytes stays current while
+# those bytes are today's (recomp.module_fingerprints), so turning this on writes nothing again. 0: by the bytes only,
+# as before.
+DRIVER_ONLY = {"recomp.py": ("link", "link_compiled", "compile_dir", "compile_dirs", "plan", "stale_files", "game_key",
+                             "c_needed", "main_kind_room", "one_queue", "scripts_level", "build_folder", "coverage",
+                             "emit", "check", "library_objects", "_library_inputs", "_library_record", "library_stamp",
+                             "library_kept", "library_touch", "compile_and_link", "_without_date")}
+
+
+def by_meaning():
+    return os.environ.get("SSBU_GEN_FINGERPRINT", "1").strip() != "0"
+
+
+def _strip_docstrings(node):
+    for n in ast.walk(node):
+        body = getattr(n, "body", None)
+        if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and body \
+                and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                and isinstance(body[0].value.value, str):
+            n.body = body[1:] or [ast.Pass()]
+
+
+def _says_only(stmt):
+    """A print() to the console whose arguments call nothing: what it says is never in the C (the generator writes
+    its files itself), and saying it changes nothing else."""
+    if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "print" and not any(k.arg == "file" for k in stmt.value.keywords)):
+        return False
+    return not any(isinstance(n, (ast.Call, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom))
+                   for a in stmt.value.args + [k.value for k in stmt.value.keywords] for n in ast.walk(a))
+
+
+def _strip_prints(node):
+    for n in ast.walk(node):
+        for field in ("body", "orelse", "finalbody"):
+            body = getattr(n, field, None)
+            if isinstance(body, list) and body and isinstance(body[0], ast.stmt):
+                kept = [s for s in body if not _says_only(s)]
+                if len(kept) != len(body):
+                    setattr(n, field, kept or [ast.Pass()])
+
+
+def meaning(name, data):
+    """What a generator source does, as bytes: its syntax tree, without docstrings (comments and layout are not
+    in it), without what it only says (a print() that calls nothing) and without the DRIVER_ONLY functions (top
+    level). Its bytes when it does not parse."""
+    try:
+        tree = ast.parse(data)
+    except (SyntaxError, ValueError):
+        return data.replace(b"\r\n", b"\n")
+    drop = set(DRIVER_ONLY.get(name, ()))
+    tree.body = [n for n in tree.body if not (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in drop)]
+    _strip_docstrings(tree)
+    _strip_prints(tree)
+    return ast.dump(tree, annotate_fields=True, include_attributes=False).encode()
+
+
+_MEANINGS = {}
+
+
+def _meaning_of(name, data):
+    """meaning()'s digest, once per source text in a run (module_fingerprint asks again for each module with hooks)."""
+    key = (name, hashlib.sha256(data).digest())
+    if key not in _MEANINGS:
+        _MEANINGS[key] = hashlib.sha256(meaning(name, data)).digest()
+    return _MEANINGS[key]
+
+
+def fingerprint(extra, legacy=None):
     """The tools' fingerprint: the generator's sources and `extra` (the runtime's set of
-    native functions and wraps, which change what is generated)."""
+    native functions and wraps, and tools/hooks.txt's entries, which change what is generated).
+    legacy: by the sources' bytes, as before SSBU_GEN_FINGERPRINT (default: when it is 0)."""
+    legacy = not by_meaning() if legacy is None else legacy
     h = hashlib.sha256()
+    if not legacy:
+        h.update(b"meaning 1\0")
     for n in GENERATOR:
         with open(os.path.join(TOOLS, n), "rb") as f:
-            h.update(n.encode() + b"\0" + f.read().replace(b"\r\n", b"\n") + b"\0")
+            data = f.read()
+        h.update(n.encode() + b"\0" + (data.replace(b"\r\n", b"\n") if legacy else _meaning_of(n, data)) + b"\0")
     h.update(extra.encode())
     return h.hexdigest()[:16]
 
@@ -164,55 +182,6 @@ def clear_stamp(d):
         os.remove(os.path.join(d, "module.txt"))
     except OSError:
         pass
-
-
-def module_dirs(tree):
-    b = os.path.join(tree, "build")
-    out = [os.path.join(b, n) for n in FIXED]
-    nro = os.path.join(b, "nro")
-    if os.path.isdir(nro):
-        out += [os.path.join(nro, n) for n in sorted(os.listdir(nro))]
-    return [d for d in out if os.path.isdir(d)]
-
-
-_built = None
-
-
-def find_built(build_id, base, skip, fp):
-    """Another tree's build dir of the module with this build id at this base, or None: one
-    generated with the same tools first, else the most recently generated."""
-    global _built
-    if _built is None:
-        _built = {}
-        for t in trees():
-            for d in module_dirs(t):
-                info = build_info(d)
-                manifest = os.path.join(d, "manifest.tsv")
-                if info and os.path.exists(manifest) and os.path.exists(os.path.join(d, "g_module.obj")):
-                    _built.setdefault((info[0], info[1]), []).append((info[3] == fp, os.path.getmtime(manifest), d))
-    found = [c for c in _built.get((build_id, base), []) if not same_path(c[2], skip)]
-    return max(found)[2] if found else None
-
-
-def adopt(src, dst):
-    """Fill module build dir `dst` with `src`'s files (hard links, else copies). Returns how
-    many were linked and copied."""
-    os.makedirs(dst, exist_ok=True)
-    for n in os.listdir(dst):   # whatever another module left here
-        if n.endswith((".c", ".obj", ".tsv", ".txt", ".tmp")):
-            os.remove(os.path.join(dst, n))
-    linked = copied = 0
-    for n in os.listdir(src):
-        if not n.endswith((".c", ".obj", ".tsv", ".txt")):
-            continue
-        s, d = os.path.join(src, n), os.path.join(dst, n)
-        try:
-            os.link(s, d)
-            linked += 1
-        except OSError:
-            shutil.copy2(s, d)
-            copied += 1
-    return linked, copied
 
 
 # ---- imports ---------------------------------------------------------------------------

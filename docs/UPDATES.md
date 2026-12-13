@@ -1,112 +1,122 @@
-# Game updates
+# The 13.0.5 update
 
-[← README](../README.md) · [Setup guide](BUILDING.md) · [Several versions](VERSIONS.md) · [DLC and unlocks](DLC-AND-UNLOCKS.md) · [Technical guide](TECHNICAL.md)
+[← README](../README.md) · [Setup guide](BUILDING.md) · [DLC and unlocks](DLC-AND-UNLOCKS.md) · [Technical guide](TECHNICAL.md)
 
-Your main NeoSmash folder holds the game version you set it up with. NeoSmash can also apply an **update file** from your own dump over that game data and build the result in a folder of its own, so you can keep and play several versions side by side.
+OpenSmash builds and plays one version of the game: **13.0.5**, its last update. Among other things, 13.0.5 adds **Kazuya and Sora** (Challenger Packs 10 and 11), so it has every DLC fighter.
 
-This has been tested with **13.0.5**, the game's last update, applied over **11.0.0**. Among other things, 13.0.5 adds **Kazuya and Sora** (Challenger Packs 10 and 11). The examples below use it; other updates go the same way.
+One version for everyone means that anyone can play with anyone (the online lobby and Quickplay only put players of the same game together), and that a bug is found and fixed in one game rather than several.
+
+**What has been checked on 13.0.5:** the game data (every block, see [below](#how-the-update-is-applied)), a build of `main` and all 98 fighter modules, and scripted runs through the menus. The title screen reads *Ver. 13.0.5*, the unlock sequence for the new content plays, and character select shows the full roster, Kazuya and Sora included. Matches haven't been checked as thoroughly.
 
 ## Contents
 
-- [Add a version](#add-a-version)
-- [Good to know](#good-to-know)
+- [What counts as 13.0.5](#what-counts-as-1305)
+- [How the installer applies it](#how-the-installer-applies-it)
+- [A folder built from another version](#a-folder-built-from-another-version)
 - [Doing it by hand](#doing-it-by-hand)
 - [How the update is applied](#how-the-update-is-applied)
 
-## Add a version
+## What counts as 13.0.5
 
-**What you need:**
+Any of these, from your own Switch:
 
-- Steps 1 to 10 of the [setup guide](BUILDING.md) done. The update is applied over the game data you connected in step 10, which must be the game's original release or an earlier version with its update merged in. (You don't need to have built it.)
-- The update file (a `.nsp`) from your own Switch, for example saved as `D:\MyDump\update.nsp`.
-- Optional: your DLC `.nsp` files in `D:\MyDump\dlc`.
-- About 10 GB of free space.
+- **The game and its 13.0.5 update** (an `.nsp`) in your game folder, side by side. The installer applies the update for you. The game as first released (1.0.0) is the best base: the update applies over it exactly. A game with an earlier update merged in works too ([how](#patching-a-merged-base)).
+- **The game installed in yuzu or Ryujinx, with its 13.0.5 update installed.** The emulator's installed-content folder holds both.
+- **A dump with 13.0.5 merged in already.**
+- For the [step-by-step setup](BUILDING.md#part-2-gather-your-game-files): the 13.0.5 update's program `.nca`, and a `romfs.bin` with the 13.0.5 update applied.
 
-**Steps:**
+Anything else is refused, with what to do:
 
-1. Open PowerShell in the NeoSmash folder ([how](BUILDING.md#step-6-open-powershell-in-the-neosmash-folder)).
-2. Run this command. Name the folder after the update's version (`--tree v13.0.5`). With no DLC, leave out `--dlc "D:\MyDump\dlc"`, and change `--jobs 8` to the number that fits your PC ([step 14](BUILDING.md#step-14-build-the-game)):
+| Where | What you see |
+| :--- | :--- |
+| The installer's window | The line under **Game files** turns red: *OpenSmash needs version 13.0.5, and this is …*, followed by what to add. **Set up and build** doesn't go on until the line is fixed: put the 13.0.5 update in the game folder and click **Check files**. |
+| The build | Step 4 checks the game's program and step 6 its data. Another version stops the build with *OpenSmash needs version 13.0.5 …* and what to do. |
+| The game | A game built from another version doesn't start: it says *This OpenSmash was built from another version of the game*, and what to do. |
+| The online lobby | It turns away a game built from another version, such as one an older OpenSmash built from 11.0.0. The overlay (<kbd>F1</kbd>) says *Netplay: OpenSmash needs game 13.0.5: run the installer again*. |
 
-   ```powershell
-   python tools/install_version.py install --tree v13.0.5 --update "D:\MyDump\update.nsp" --dlc "D:\MyDump\dlc" --keys "D:\MyKeys" --jobs 8
-   ```
+The answer is the same each time: put the game's 13.0.5 update (an `.nsp` file) in your game folder, next to the game, and run `OpenSmash.exe` again. If you made `romfs.bin` by hand, make it again with the 13.0.5 update applied.
 
-3. Wait. It applies the update (a few minutes), takes out the fighters, then builds the game, which takes a long time the first time. If it stops, run the same command again: it carries on where it stopped.
-4. It's done when it says `done in …` and names the new `build\ssbu.exe`.
-5. Double-click **`Play SSBU.bat`**. It now asks which version to start.
+## How the installer applies it
 
-The first time, the new version gets a **copy** of your main save, which the game upgrades when it starts. The main save stays as it was, and from then on each version keeps its own. The fonts and the shaders already prepared are copied over too.
+When your game folder has the game and its 13.0.5 update side by side, the installer applies the update while it prepares your game files (`tools/build_game.py`, step 6):
 
-## Good to know
+1. It takes the game's program from the update and checks that it is 13.0.5's.
+2. It reads the game's own data where it is, or first decrypts it into `dump\modules` (about 15 GB) when it is still encrypted as the Switch stores it.
+3. `tools/update.py` lays the update over that data. The update's own data goes into `dump\modules\romfs_patch.bin` (about 3.6 GB), and `romfs.layers` maps where each piece of the updated data comes from. Nothing else is copied. This takes a few minutes.
+4. Every 16 KB block of the result is checked against the update's own SHA-256 hashes.
 
-- **Multiplayer needs the same version on every PC.** A 13.0.5 player can't play with an 11.0.0 one.
-- **The unlock tool** knows the save layouts of 11.0.0 and 13.0.5, which are the same, and refuses other versions. The game unlocks Kazuya and Sora itself when you have their DLC ([DLC and unlocks](DLC-AND-UNLOCKS.md)).
-- **The local bundler** (`tools/bundle_ssbu.py`) only understands a plain `romfs.cfg`, so it refuses an update's folder rather than make a broken bundle. The [Linux packager](../README-LINUX.md) handles both.
-- **What has been checked on 13.0.5:** the game data (every block, see [below](#how-the-update-is-applied)), a build of `main` and all 98 fighter modules, and scripted runs through the menus. The title screen reads *Ver. 13.0.5*, the unlock sequence for the new content plays, and character select shows the full roster, Kazuya and Sora included. Matches haven't been checked thoroughly.
-- **Managing several versions** (folders, choosing at start, sharing, disk space) is in [Several versions](VERSIONS.md).
+- **Over the game as first released (1.0.0),** the update applies exactly, as it does on a Switch, and every block matches.
+- **Over a game with an earlier update merged in** (for example 11.0.0 rebuilt into one file, or the game as a console dumps it, already updated), the update is rebuilt over it ([how](#patching-a-merged-base)). Each block that still doesn't match is then looked for by its hash in your game's file and the update's data. With 13.0.5 over a merged 13.0.4, every block matched in the end.
+- **When some blocks still can't be confirmed,** the install goes on: `dump\modules\romfs.unverified.txt` lists them with the files each one falls in, and the installer prints a WARNING with their number. If the game then crashes while loading its data, the crash may come from these blocks: the game's log and every crash report say so. A player's merged base once left the files of one model (LoupeSubstance) wrong this way, and the game crashed at boot. The game's original release (1.0.0) with the 13.0.5 update next to it, or a dump with 13.0.5 merged in, always gives data with every block confirmed.
+
+Leave your game files where they are afterwards: the game reads its data from them.
+
+## A folder built from another version
+
+OpenSmash used to build other versions of the game too, and many OpenSmash folders were set up from 11.0.0. Such a folder is **set up again as 13.0.5** the next time you run the installer (`OpenSmash.exe`; on Linux `install-opensmash.sh`, on a Mac `Install OpenSmash.command`), once your game folder has the 13.0.5 update:
+
+1. Put the game's 13.0.5 update `.nsp` in your game folder, next to the game. (With yuzu or Ryujinx, install the update there.)
+2. Run the installer. It says *This folder was set up from version 11.0.0 of the game. OpenSmash needs 13.0.5 now*, and sets the folder up again from your game folder.
+3. It clears what your old game files made: the game's program, the game data's settings and the update's files, the DLC list, the fighters and the built game. A decrypted copy of the game, if the installer made one, stays, and the update is applied over it. Then it builds the game again, as 13.0.5.
+
+**What stays:** your save, your settings (`controllers.ini`, `display.ini`, the `online_*.txt` files), your multiplayer identity (`netplay_id.txt`), the fonts, and the shaders already prepared. The first time 13.0.5 loads an 11.0.0 save, it upgrades it itself ([13.0.5's save](DLC-AND-UNLOCKS.md#1305s-save)).
+
+Without the update in the game folder, the installer stops before it clears anything and says what to add. The game built before stays as it was until then, but the online lobby turns it away.
+
+> [!TIP]
+> **Had a `v13.0.5` folder?** The version tool OpenSmash had before put 13.0.5 in a folder of its own, `v13.0.5\`, with a save of its own. OpenSmash doesn't use that folder any more, and the installer says so when it sets your folder up again. To play on from the save in it, close the game and copy `v13.0.5\save` over the OpenSmash folder's `save\` (keep a copy of the old `save\` if you may want it back). Then `v13.0.5\` can be deleted.
 
 ## Doing it by hand
 
-`tools/install_version.py` runs the steps below and the build. To run them one at a time instead, from the NeoSmash folder (with 13.0.5 as the example):
+For the [step-by-step setup](BUILDING.md), when you have the game's data without the update (its `romfs.bin`, or a decrypted program `.nca`) and the update's `.nsp`, apply the update yourself, from the OpenSmash folder:
 
-```powershell
-python tools/update.py apply "D:\MyDump\update.nsp" --base dump/modules/romfs.cfg --keys "D:\MyKeys" --tree v13.0.5
-```
+1. Do steps 1 to 9 of the setup guide. In [step 10](BUILDING.md#step-10-connect-your-game-data), connect the game's own data, without the update: its `romfs.bin`, or, with the decrypted `.nca` way, the game's own program `.nca` (not the update's).
+2. Keep that configuration under another name, as the update's base:
 
-```powershell
-python tools/nca.py aoc-cfg "D:\MyDump\dlc" --keys "D:\MyKeys" --out v13.0.5/dump/modules/aoc.cfg
-```
+   ```powershell
+   Copy-Item dump\modules\romfs.cfg dump\modules\romfs_base.cfg
+   ```
 
-```powershell
-python tools/arc.py nro --tree v13.0.5
-```
+3. Apply the update (example paths):
 
-```powershell
-python tools/recomp.py all v13.0.5/dump/exefs --out v13.0.5/build --tree v13.0.5 --jobs 16
-```
+   ```powershell
+   python tools/update.py apply "D:\MyDump\update.nsp" --base dump/modules/romfs_base.cfg --keys "D:\MyKeys"
+   ```
 
-- `apply` takes a few minutes and ends by reading the whole result back and checking every block. `python tools/update.py verify <update.nsp> --keys <dir> --tree v13.0.5` repeats that check on its own.
-- `aoc-cfg` is optional. It takes an installed-content folder or a folder of DLC `.nsp` files.
-- The last command builds `main` and every fighter module of that version, which takes a long time the first time.
+4. Go on with steps 11 to 14 (DLC, controllers, fighters, build).
 
-Then copy `dump/fonts` and `dump/shadercache` into `v13.0.5/dump`. The shader cache is keyed by shader, so shaders already prepared for the main version are reused. To keep your progress, copy `save` into `v13.0.5` too.
-
-To start that version without a launcher:
-
-```powershell
-v13.0.5\build\ssbu.exe v13.0.5\dump\modules --status 30 > v13.0.5\build\play.log 2>&1
-```
-
-`SSBU_TREE=v13.0.5 tools/menurun.sh <out dir>` runs the scripted menu test on that version.
+- `apply` writes the update's program into `dump/exefs`, in place of the one from step 8, and the updated data's `dump/modules/romfs.cfg`.
+- It takes a few minutes, and ends by reading the whole result back and checking every block. `python tools/update.py verify "D:\MyDump\update.nsp" --keys "D:\MyKeys"` repeats that check on its own.
+- Don't move or delete the base's file or `romfs_patch.bin` afterwards: the game reads both.
 
 ## How the update is applied
 
 ### What it makes
 
-With `--tree v13.0.5`:
-
-| Folder | Contents |
+| Where | What |
 | :--- | :--- |
-| `v13.0.5/dump/exefs` | The update's program: `main`, `sdk`, `subsdk0`, `rtld`, `main.npdm`. |
-| `v13.0.5/dump/modules` | The updated RomFS: `romfs.cfg`, `romfs.layers` and `romfs_patch.bin` (the update's own data, about 3.6 GB). Later also `aoc.cfg` and the module images. |
-| `v13.0.5/dump/nro` | That version's fighter modules (`tools/arc.py nro --tree`). |
-| `v13.0.5/build` | Its build (`tools/recomp.py --tree`). |
-| `v13.0.5/save` | Its own save. |
+| `dump/exefs` | The update's program: `main`, `sdk`, `subsdk0`, `rtld`, `main.npdm`. |
+| `dump/modules` | The updated data: `romfs.cfg`, `romfs.layers` and `romfs_patch.bin` (the update's own data, about 3.6 GB), plus `romfs.unverified.txt` when some blocks couldn't be confirmed. The installer also keeps the base's configuration here (`romfs_base.cfg`), and its decrypted copy of the game when it made one. |
 
-Git ignores version folders, as it does `dump/` and `build/`.
+Git ignores `dump/`.
 
 ### Patching a merged base
 
-An update's RomFS is a patch over the RomFS of the game's **original release**: a map of the new image whose pieces are either the update's own data or bytes of the original release at given places.
+An update's data is a patch over the data of the game's **original release**: a map of the new image whose pieces are either the update's own data or bytes of the original release at given places.
 
-If your base RomFS is the original release, unpacked, those places are right. `update.py` checks that first, and then applies the patch exactly. If your base already has an earlier update merged in (for example 11.0.0 rebuilt into one plain file), they aren't, and applying the patch the usual way would give a corrupt game. So `update.py` finds the pieces again:
+If your base is the original release, unpacked, those places are right. `update.py` checks that first (256 blocks across the image against the update's hashes), and then applies the patch exactly. If your base already has an earlier update merged in (for example 11.0.0 rebuilt into one plain file), they aren't, and applying the patch the usual way would give a corrupt game. So `update.py` finds the pieces again:
 
 1. **Files.** data.arc's file tables, in both versions, give every file's place in the new image and in your base. A file the patch takes from the original release is found under its path in the base, or as another file of exactly the same size. Music and movies come from their own table. The padding between files is taken from its neighbours, or is zeros.
 2. **Checking.** The update carries a SHA-256 hash for every 16 KB block of the new image, so every guess is checked. A block that fails is solved again with more candidates: the shift of the nearest confirmed data in the original release's own order, the same bytes elsewhere in the image, or zeros. First one piece at a time, then several.
+3. **Looking for a block by its hash.** A block still unconfirmed once the whole image is written is looked for as a whole: any 16 KB run, at any offset, of your base's file or of `romfs_patch.bin` whose SHA-256 is the one the update has for that block. Hashing 16 KB at every offset of 16 GB would take far too long, so runs of 32 bytes anchor the search: the block's certain bytes (the update's own data in it), and pieces of its best guess, which is most often wrong in only a few hundred bytes. Only the places where an anchor occurs are hashed, in one pass over each file for all the blocks (under a minute for a 16 GB base). A block found is mapped there in `romfs.layers`.
 
-With 13.0.5 over a merged 11.0.0 base, **1,074,269 of 1,074,277 blocks matched the update's hashes**. The other 8 blocks (128 KB) are inside a few models' material, texture and helper-bone files whose original-release bytes no longer exist in a merged base. They keep the best guess and are listed in `romfs.unverified.txt`. None of them is in a fighter module. With the original release's RomFS as the base, the patch applies exactly.
+With 13.0.5 over a merged 13.0.4 base, steps 1 and 2 confirmed **1,074,276 of 1,074,277 blocks**. The last one (inside four model files) was all original-release data, its best guess wrong in 202 bytes; step 3 found it in the base 4 KB before its place, and **every block matched**. With 13.0.5 over a merged 11.0.0 base, steps 1 and 2 had left 8 blocks (inside a few models' material, texture and helper-bone files).
 
-Some updates don't carry every hash. For a block that is unchanged since the original release, they reuse that release's hash, which isn't in the update. 13.0.5 carries all of its own. Such blocks are checked through the level of the hash tree above: one hash covers the hashes of 512 blocks, and the tree goes up to a single hash in the update's header. Over a merged base, a group of 512 that doesn't match has its pieces tried other ways until it does. A group that still doesn't match is listed in `romfs.unverified.txt` as all 512 blocks, even if only one or two of them are wrong.
+Blocks still unconfirmed after step 3 keep the best guess and are listed in `romfs.unverified.txt`, each with what it holds: data.arc's files by offset, size and path hash (data.arc stores only hashes of its paths), its streams, other RomFS files, or padding. The install goes on, since most players can't dump the original release (a console dumps the game already updated) and a merged base is what they have. `tools/build_game.py` prints a WARNING with their number, the game logs `[fs] warning: game data: N blocks of 16 KB unconfirmed ...` at start, and every crash report carries that line. With the original release's data as the base, the patch applies exactly.
+
+An install made before step 3 existed can be finished in place: `python tools/update.py recover <the 13.0.5 update> --keys <dir>` verifies `dump\modules\romfs.cfg`, looks for the unconfirmed blocks and maps those it finds (`--dry-run` only says which it would find, and where, and changes nothing).
+
+13.0.5 carries a hash of its own for every block. An update that takes some of its hashes from the original release isn't 13.0.5's, and `update.py` refuses it.
 
 ### Reading it
 

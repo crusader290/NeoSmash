@@ -30,12 +30,12 @@ NeoSmash plays the game's **Local Wireless** mode over the internet. To the game
 | [**Online mode**](#online-mode-quickplay) | Quickplay with anyone searching (new) | None | `Play SSBU.bat` |
 | [**Steam lobby (Australia)**](#steam-lobby-australia) | Everyone with NeoSmash, one shared lobby | None | `Play SSBU Steam.bat` |
 | [**Through Steam**](#through-steam-friends) | Friends, from anywhere, with low delay | None | `Host SSBU Steam.bat` and `Join SSBU Steam.bat` |
-| [**Private room**](#private-room) | A group with one host | The host may need to open a port | `Host SSBU Netplay.bat` and `Join SSBU Netplay.bat` |
+| [**Private room**](#private-room) | A group with one host | The host may need to open a port | `launchers\Host SSBU Netplay.bat` and `launchers\Join SSBU Netplay.bat` |
 | [**Your own lobby**](#run-your-own-lobby) | Communities with a server | The server's port | `Play SSBU.bat` |
 
 The online lobby is the easiest: nobody hosts anything outside the game, and nobody touches their router.
 
-On Linux ([README-LINUX.md](README-LINUX.md)), `run.sh`, `run-offline.sh`, `host-netplay.sh` and `join-netplay.sh` do what `Play SSBU.bat`, `Play SSBU Offline.bat`, `Host SSBU Netplay.bat` and `Join SSBU Netplay.bat` do. Windows and Linux players with the same game version play together.
+On Linux ([docs/LINUX.md](docs/LINUX.md)), `play-ssbu.sh`, `launchers/play-ssbu-offline.sh`, `launchers/host-ssbu-netplay.sh` and `launchers/join-ssbu-netplay.sh` do what `Play SSBU.bat`, `Play SSBU Offline.bat`, `launchers\Host SSBU Netplay.bat` and `launchers\Join SSBU Netplay.bat` do. Windows and Linux players with the same game version play together.
 
 ## Before you play
 
@@ -135,7 +135,7 @@ One player hosts a room on their own PC; the others join it with the host's addr
 
 ### The host
 
-1. Double-click **`Host SSBU Netplay.bat`**.
+1. Double-click **`launchers\Host SSBU Netplay.bat`**.
 2. It asks three questions:
    - **Your player name:** type your name and press <kbd>Enter</kbd>.
    - **Room name:** type the name you agreed on and press <kbd>Enter</kbd>.
@@ -148,7 +148,7 @@ The address above is only an example. Use the one your own launcher shows, or a 
 
 ### Joining players
 
-1. Double-click **`Join SSBU Netplay.bat`**.
+1. Double-click **`launchers\Join SSBU Netplay.bat`**.
 2. It asks three questions:
    - **Host's address:** type the address the host sent you, including the `:` and port, and press <kbd>Enter</kbd>.
    - **Your player name:** type your name and press <kbd>Enter</kbd>.
@@ -167,7 +167,7 @@ Joining players don't need to change anything on their routers.
 | Different homes, UPnP works | The public address the launcher shows | Nothing more: the launcher opened the port. |
 | Different homes, port forwarded by hand | The host's public address and port | Forward **UDP 39420** on the router to the host PC; allow it in the firewall. |
 | Everyone on one VPN or virtual LAN | The host's VPN address and port | Everyone joins the same virtual network and allows traffic between its members. |
-| A relay on a server | The server's address and port | Everyone, the host included, uses `Join SSBU Netplay.bat`. |
+| A relay on a server | The server's address and port | Everyone, the host included, uses `launchers\Join SSBU Netplay.bat`. |
 
 If your internet provider uses carrier-grade NAT, or your router sits behind another router, forwarding a port at home may not be enough. A virtual LAN, a relay on a server, or the [online lobby](#online-lobby) is usually easier.
 
@@ -248,7 +248,7 @@ python tools/ssbu_relay.py --port 39420 --verbose
 2. Every player puts the lobby's address in `online_server.txt` and starts the game with `Play SSBU.bat`.
 3. One player creates a Local Wireless room; the others pick it.
 
-`Join SSBU Netplay.bat` with the lobby's address works too; the room name then acts as the lobby code.
+`launchers\Join SSBU Netplay.bat` with the lobby's address works too; the room name then acts as the lobby code.
 
 | Task | How |
 | :--- | :--- |

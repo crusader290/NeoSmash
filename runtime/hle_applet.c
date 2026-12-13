@@ -1,12 +1,15 @@
 /* Library applets - the system's own full-screen programs a game can call up: web pages
- * (the electronic manual, news), the software keyboard, the shop. The keyboard is a Windows
- * text box here; the others don't exist, so each behaves as if the player opened it and
- * immediately backed out. */
+ * (the electronic manual, news), the software keyboard, the shop. The keyboard is the settings
+ * menu's on-screen keyboard over the game, typed with a pad or the keyboard (Windows and Linux),
+ * else a text box (Windows' own dialog; an alert on macOS, zenity's on Linux); the others
+ * don't exist, so each behaves as if the player opened it and immediately backed out. */
 #define _CRT_SECURE_NO_WARNINGS
 #include "host.h"
 #include "gpu_backend.h"
+#include <stdio.h>
 
 void watchdog_pause(int on);   /* debug_watchdog.c */
+int menu_osk_run(const char *title, const char *guide, const char *initial, int min_len, int max_len, char *out, size_t cap);   /* gpu_menu.c */
 
 #define R_CANCELED RESULT(162, 1)         /* "the user closed the applet" */
 #define R_SWKBD_CANCELED RESULT(159, 1)   /* nn::swkbd's own: what ShowKeyboard returns for "back" */
@@ -130,7 +133,34 @@ HLE(_ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE) {
     u64 work = ld64(arg + 0x4D0);
     u32 offset = ld32(arg + 0x3C0), length = ld32(arg + 0x3C4);
     if (work && length) guest_text(k.text, 1024, work + offset, length < 1000 ? length : 1000);
-    int ok = ask_text(&k);
+    /* the menu's on-screen keyboard over the game (pad or keyboard, as the console's own keyboard; the
+     * header as its title, the guide greyed in the empty box), unless SSBU_SWKBD=dialog or the renderer
+     * can't show a frame again (none shown yet). Several lines allowed: typed on one. */
+    int ok = -1;
+    const char *how = getenv("SSBU_SWKBD");
+    if (how && !_strnicmp(how, "text:", 5)) {
+        /* (tests: headless runs walked by SSBU_SEQ) answered at once: that text, or the game's own when empty */
+        if (how[5]) MultiByteToWideChar(CP_UTF8, 0, how + 5, -1, k.text, 1024);
+        char asked[200];
+        WideCharToMultiByte(CP_UTF8, 0, k.header[0] ? k.header : k.guide, -1, asked, sizeof asked, NULL, NULL);
+        fprintf(stderr, "[swkbd] \"%s\" (%d to %d characters%s) answered with SSBU_SWKBD's text (%d characters)\n", asked,
+                k.min_len, k.max_len, k.multiline ? ", several lines" : "", (int)wcslen(k.text));
+        ok = 1;
+    } else if (!(how && !_stricmp(how, "dialog"))) {
+        static char title[400], guide[800], initial[4096], typed[4096];
+        WCHAR head[200] = L"";   /* the header, then the sub text */
+        _snwprintf(head, 199, L"%ls%ls%ls", k.header, k.header[0] && k.sub[0] ? L": " : L"", k.sub);
+        WideCharToMultiByte(CP_UTF8, 0, head, -1, title, sizeof title, NULL, NULL);
+        WideCharToMultiByte(CP_UTF8, 0, k.guide, -1, guide, sizeof guide, NULL, NULL);
+        WideCharToMultiByte(CP_UTF8, 0, k.text, -1, initial, sizeof initial, NULL, NULL);
+        watchdog_pause(1);
+        ok = menu_osk_run(title, guide, initial, k.min_len, k.max_len, typed, sizeof typed);
+        watchdog_pause(0);
+        if (ok == 1) MultiByteToWideChar(CP_UTF8, 0, typed, -1, k.text, 1024);
+        fprintf(stderr, "[swkbd] \"%s\" (%d to %d characters): %s\n", title[0] ? title : guide, k.min_len, k.max_len,
+                ok == 1 ? "typed on the on-screen keyboard" : ok == 0 ? "cancelled" : "no frame to draw it over: the dialog");
+    }
+    if (ok < 0) ok = ask_text(&k);
     /* the text (also on Cancel: what the box held, as the console's keyboard reports it) */
     u64 ptr = out ? ld64(out) : 0, size = out ? ld64(out + 8) : 0;
     if (ptr && size >= (utf8 ? 1u : 2u)) {
@@ -151,9 +181,14 @@ HLE(_ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE) {
 }
 
 #else
-/* Linux: the text box is zenity's (GNOME's dialog tool), else kdialog's, else the terminal's. */
+/* Linux: the settings menu's on-screen keyboard, as on Windows; the text box (SSBU_SWKBD=dialog, or
+ * before the first frame) is zenity's (GNOME's dialog tool), else kdialog's, else the terminal's.
+ * macOS: an alert over the game's window (macos/window.m: AppKit's, on the main thread; it shows
+ * in the game's full-screen space too, and takes the keyboard), else the terminal's. */
 #include <spawn.h>
+#include <strings.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 extern char **environ;
 
@@ -195,6 +230,10 @@ static size_t utf16_of(const char *s, u16 *out, size_t cap) {   /* UTF-8 -> UTF-
 
 static size_t count16(const u16 *w) { size_t n = 0; while (w[n]) n++; return n; }
 
+#ifdef __APPLE__
+/* (macos/window.m) 1 OK (the answer in text), 0 cancelled, -1 no window */
+int rt_window_ask_text(const char *prompt, const char *initial, char *text, size_t cap);
+#else
 /* Run a dialog program; its standard output (trailing newline dropped) into out. Returns its
  * exit status, or -1 if it could not run. */
 static int run_dialog(char *const argv[], char *out, size_t cap) {
@@ -221,9 +260,15 @@ static int run_dialog(char *const argv[], char *out, size_t cap) {
     if (n && out[n - 1] == '\n') out[--n] = 0;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+#endif
 
 /* Ask for the text: 1 OK (answer in text), 0 cancelled. */
 static int ask_text_now(const char *prompt, const char *initial, int multiline, char *text, size_t cap) {
+#ifdef __APPLE__
+    (void)multiline;   /* (one line, as on Linux) */
+    int r = rt_window_ask_text(prompt, initial, text, cap);
+    if (r >= 0) return r;
+#else
     char marked[4096];   /* (zenity reads its text as Pango markup) */
     size_t m = 0;
     for (const char *q = prompt; *q && m + 6 < sizeof marked; q++) {
@@ -241,6 +286,7 @@ static int ask_text_now(const char *prompt, const char *initial, int multiline, 
     r = run_dialog(kdialog, text, cap);
     if (r == 0) return 1;
     if (r == 1) return 0;
+#endif
     if (isatty(0)) {   /* no dialog program: the terminal the game runs in */
         fprintf(stderr, "\n[keyboard] %s\n[keyboard] text (empty line keeps \"%s\"): ", prompt, initial);
         if (!fgets(text, (int)cap, stdin)) return 0;
@@ -248,7 +294,11 @@ static int ask_text_now(const char *prompt, const char *initial, int multiline, 
         if (!text[0]) snprintf(text, cap, "%s", initial);
         return 1;
     }
+#ifdef __APPLE__
+    fprintf(stderr, "[keyboard] no window or terminal: answering with the initial text\n");
+#else
     fprintf(stderr, "[keyboard] no zenity, kdialog or terminal: answering with the initial text\n");
+#endif
     snprintf(text, cap, "%s", initial);
     return 1;
 }
@@ -292,8 +342,31 @@ HLE(_ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE) {
     utf8_of(initial, ni, init8, sizeof init8);
     int ok;
     size_t n;
+    const char *how = getenv("SSBU_SWKBD");
     for (;;) {
-        ok = ask_text(prompt, init8, multiline, text8, sizeof text8);
+        if (how && !strncasecmp(how, "text:", 5)) {   /* (tests: answered at once, as on Windows) */
+            snprintf(text8, sizeof text8, "%s", how[5] ? how + 5 : init8);
+            fprintf(stderr, "[swkbd] answered with SSBU_SWKBD's text (%d bytes)\n", (int)strlen(text8));
+            ok = 1;
+        } else {
+            ok = -1;
+            if (!(how && !strcasecmp(how, "dialog"))) {
+                /* the settings menu's on-screen keyboard over the game, as on Windows (the header and
+                 * sub text as its title, the guide greyed in the empty box); -1 before any frame is
+                 * shown, and always on macOS, whose renderer shows none again: the text box then */
+                char title[600], head8[200], sub8[400], guide8[800];
+                utf8_of(header, count16(header), head8, sizeof head8);
+                utf8_of(sub, count16(sub), sub8, sizeof sub8);
+                utf8_of(guide, count16(guide), guide8, sizeof guide8);
+                snprintf(title, sizeof title, "%s%s%s", head8, head8[0] && sub8[0] ? ": " : "", sub8);
+                watchdog_pause(1);
+                ok = menu_osk_run(title, guide8, init8, min_len, max_len, text8, sizeof text8);
+                watchdog_pause(0);
+                fprintf(stderr, "[swkbd] \"%s\" (%d to %d characters): %s\n", title[0] ? title : guide8, min_len, max_len,
+                        ok == 1 ? "typed on the on-screen keyboard" : ok == 0 ? "cancelled" : "no frame to draw it over: the text box");
+            }
+            if (ok < 0) ok = ask_text(prompt, init8, multiline, text8, sizeof text8);
+        }
         n = utf16_of(ok ? text8 : init8, answer, sizeof answer / sizeof *answer);
         if ((int)n > max_len) answer[n = (size_t)max_len] = 0;
         if (!ok || (int)n >= min_len) break;

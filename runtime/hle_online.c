@@ -11,7 +11,11 @@
  * matches run between the players' virtual addresses, as Local Wireless's do.
  *
  * SSBU_ONLINE_SERVER=host:port overrides the server (default 10.13.0.1:60000); "off" leaves
- * the game's own address (and Online fails, as offline). */
+ * the game's own address (and Online fails, as offline).
+ *
+ * SSBU_NEX_LOCAL=1 (tests) puts the game server in the game (net_nex*.c, tools/nex in C), over any network: its
+ * streams to 10.13.0.1 go to that server instead of a TCP connection, and the datagrams of Pia's NAT check to
+ * 10.13.0.1 / 10.13.255.254 are answered here (every player "open", with its own virtual address and port). */
 #define _CRT_SECURE_NO_WARNINGS
 #ifdef _WIN32
 #include <winsock2.h>
@@ -37,18 +41,35 @@ typedef int SOCKET;
 
 #include "host.h"
 #include "net.h"
+#include "net_backend.h"
+#include "net_nex.h"
 #include "online.h"
+#include "room_code.h"
 
 #define DEFAULT_HOST "10.13.0.1"
 #define DEFAULT_PORT 60000
 
+/* The game server in the game: SSBU_NEX_LOCAL=1 (tests) */
+static int nex_local(void) {
+    const char *v = getenv("SSBU_NEX_LOCAL");
+    if (v && *v) return atoi(v) != 0;
+    (void)net_configured();   /* (the network started on first use, as before) */
+    return 0;
+}
+
 /* The server to log in to: 0 when online play is off (it needs the online lobby: a private
- * room's relay in the host's game has no game server). */
+ * room's relay in the host's game has no game server - or the one in the game, SSBU_NEX_LOCAL). */
 static int online_server(char *host, size_t n, u16 *port) {
     const char *v = getenv("SSBU_ONLINE_SERVER");
     if (v && !strcmp(v, "off")) return 0;
+    if (nex_local()) {   /* (the server in the game answers as 10.13.0.1 and nncs2 as 10.13.255.254, whatever was asked) */
+        if (!net_configured()) return 0;
+        snprintf(host, n, "%s", DEFAULT_HOST);
+        *port = DEFAULT_PORT;
+        return 1;
+    }
     if (!v || !*v) {
-        if (!net_configured() || !getenv("SSBU_NET_RELAY")) return 0;
+        if (!net_configured() || !net_relay_address()) return 0;
         snprintf(host, n, "%s", DEFAULT_HOST);
         *port = DEFAULT_PORT;
         return 1;
@@ -83,9 +104,9 @@ static u32 dotted_ip(const char *name) {
     return a << 24 | b << 16 | d << 8 | e;
 }
 
-/* NEX's login job, the step that works out the game server's address (11.0.0: main+0x249190;
+/* NEX's login job, the step that works out the game server's address (main+0x249190;
  * the job is x0, its NgsFacade at +360). Give the facade the direct address first. */
-/* signature: f81b0ffc a9015ff8 a90257f6 a9034ff4 a9047bfd 910103fd d10d83ff b9417808 aa0003f3 3100051f 54.....0 9100e3e8 9....... b9403be8 b9418269 4b090108 */
+/* signature: 16 words, sha256 c9c626b15efbb3b4 */
 HLE_WRAP(7100249190) {
     u64 facade = ld64(c->x[0] + 360);
     char host[64];
@@ -104,9 +125,9 @@ HLE_WRAP(7100249190) {
     f_7100249190_orig(c);
 }
 
-/* NEX's InetAddress from a name (11.0.0: main+0x1becd0; x0 the address, x1 the name -> bool):
+/* NEX's InetAddress from a name (main+0x1becd0; x0 the address, x1 the name -> bool):
  * the address is at +12, in network order. */
-/* signature: d10643ff f900b3fc a9174ff4 a9187bfd 910603fd aa0103f4 aa0003f3 .0.....1 91....21 aa1403e0 9....... 34.....0 .0.....1 91....21 aa1403e0 9....... */
+/* signature: 16 words, sha256 324bea721ad32d31 */
 HLE_WRAP(71001becd0) {
     const char *name = c->x[1] ? P(const char, c->x[1]) : NULL;
     int ours = nintendo_name(name);
@@ -120,11 +141,11 @@ HLE_WRAP(71001becd0) {
     f_71001becd0_orig(c);
 }
 
-/* Pia's name resolution (11.0.0: main+0xba850; x0 the name, x4 a Pia InetAddress, whose IPv4
+/* Pia's name resolution (main+0xba850; x0 the name, x4 a Pia InetAddress, whose IPv4
  * address is at +8 in host order -> bool): the NAT check servers are the online server too.
  * Pia's NAT check needs its two servers at different addresses: nncs2 gets the last address of
  * the server's /16 (10.13.255.254), which the online lobby keeps for it (tools/nex/server.py). */
-/* signature: d10183ff f9001bf5 a9044ff4 a9057bfd 910143fd aa0103f4 aa0003f5 910003e0 321c07e2 2a1f03e1 aa0403f3 9....... 321f03e8 910003e2 d10063a3 aa1503e0 */
+/* signature: 16 words, sha256 ea3c274364ccadf2 */
 HLE_WRAP(71000ba850) {
     const char *name = c->x[0] ? P(const char, c->x[0]) : NULL;
     int ours = nintendo_name(name);
@@ -205,12 +226,31 @@ typedef struct Stream {
     u32 len, cap;
     u32 vip;
     u16 vport, dport;
+    /* (rollback, online_rb_*) what the game read and sent, for a savestate's load: the last HIST bytes of each */
+    u64 taken, sent, resend;   /* (resend < sent after a load: the game sends again what it had sent; left out while it matches) */
+    u8 *hist, *shist;
+    int local;               /* to the game server in the game (nex_local) */
 } Stream;
 #define STREAMS 16
 static Stream streams[STREAMS];
 static SRWLOCK stream_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE stream_change = CONDITION_VARIABLE_INIT;
 static u32 stream_gen;
+
+/* ---- rollback (SSBU_RB): a stream through a savestate's load ---------------------------------------
+ * A load puts the game's memory back as it was at a save, NEX's state with it: what it read from a stream
+ * since is forgotten, and what it sent since it will send again. The stream itself can't go back, so it is
+ * the stream's ends that are made to agree: the bytes the game read after the save are put back in front of
+ * what is waiting (it reads them again), and the bytes it sends again are left out as long as they are the
+ * ones it had sent (once they differ, the rest goes: the lobby's NEX server then sees a packet twice, which
+ * it takes as a repeat). Kept only once savestates are taken (online_rb_save), HIST bytes a stream. */
+#define HIST (256u << 10)
+static int rb_keep;
+static long long rb_back_bytes, rb_resent_left_out, rb_resend_differ;
+static void hist_put(u8 **ring, u64 at, const u8 *data, u64 n) {
+    if (!*ring && !(*ring = malloc(HIST))) return;
+    for (u64 i = 0; i < n; i++) (*ring)[(at + i) % HIST] = data[i];
+}
 
 static Stream *stream_of(i32 fd) {
     for (int i = 0; i < STREAMS; i++)
@@ -223,11 +263,134 @@ static void changed(void) {
     net_wake();
 }
 
-/* The lobby's real address: SSBU_NET_RELAY = host[:port]. */
+/* ---- the game server in the game (net_nex.h) ----------------------------------------------------------
+ * One server, its calls under nex_lock (taken before stream_lock, never inside it). What it sends to a stream goes
+ * into the stream's buffer, as the lobby's bytes would; its datagrams to this player's sockets. */
+static SRWLOCK nex_lock = SRWLOCK_INIT;
+static NexServer *nex_srv;
+static int nex_woke;
+static void nex_stream_out(void *ctx, u32 ip, u16 port, u16 sport, const u8 *data, size_t n) {
+    (void)ctx;
+    AcquireSRWLockExclusive(&stream_lock);
+    for (int i = 0; i < STREAMS; i++) {
+        Stream *st = &streams[i];
+        if (!st->fd || !st->local || st->vip != ip || st->vport != port || st->dport != sport || st->eof) continue;
+        if (st->len + n > (16u << 20)) { st->eof = 1; nex_woke = 1; break; }   /* (a game that does not read: the stream ends) */
+        if (st->len + n > st->cap) {
+            u32 cap = st->cap ? st->cap : 65536;
+            while (cap < st->len + n) cap *= 2;
+            u8 *b = realloc(st->buf, cap);
+            if (!b) { st->eof = 1; break; }
+            st->buf = b;
+            st->cap = cap;
+        }
+        memcpy(st->buf + st->len, data, n);
+        st->len += (u32)n;
+        nex_woke = 1;
+        break;
+    }
+    ReleaseSRWLockExclusive(&stream_lock);
+}
+static void nex_datagram_out(void *ctx, u32 ip, u16 port, u32 src_ip, u16 sport, const u8 *data, size_t n) {
+    (void)ctx;
+    vsock_deliver(src_ip, sport, ip, port, data, (u32)n);
+}
+static const char *nex_part_of(void *ctx, u32 ip) {   /* (who may meet: game build, lobby code, simulation version, mods) */
+    static char part[64];
+    (void)ctx; (void)ip;
+    if (!part[0]) net_part_key(part, sizeof part);
+    return part;
+}
+/* The players' fighter records (their GSP, DataStore 82 / 84) in nex_powers.bin beside the save folder, as
+ * netplay_id.txt: the game asks for them at each login and shows the GSP they hold. */
+static void nex_powers_path(char *path, size_t n) {
+    const char *root = getenv("SSBU_DATA_ROOT");
+    if (root) snprintf(path, n, "%s/nex_powers.bin", root);
+    else snprintf(path, n, "%s/../../nex_powers.bin", rt_data_dir);
+}
+static void nex_powers_load(NexServer *ns) {
+    char path[1024];
+    nex_powers_path(path, sizeof path);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    static u8 buf[NEX_POWER_ENTRY * 4096];
+    size_t n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    nex_server_set_powers(ns, buf, n);
+}
+static void nex_powers_changed(void *ctx) {   /* (under nex_lock) */
+    (void)ctx;
+    size_t n;
+    const u8 *d = nex_server_powers(nex_srv, &n);
+    char path[1024], tmp[1040];
+    nex_powers_path(path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    int ok = fwrite(d, 1, n, f) == n;
+    ok &= fclose(f) == 0;
+    if (ok) MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING);
+}
+static void nex_log_line(void *ctx, int level, const char *line) { (void)ctx; (void)level; if (net_log()) fprintf(stderr, "[nex] %s\n", line); }
+/* the server, under nex_lock, its clock set (NULL: none could be made) */
+static NexServer *nex_enter(void) {
+    AcquireSRWLockExclusive(&nex_lock);
+    if (!nex_srv) {
+        NexIo io = {NULL, nex_stream_out, nex_datagram_out, nex_part_of, nex_log_line, NULL, NULL, nex_powers_changed};
+        nex_srv = nex_server_new(&io, nex_store_local(), net_log());
+        /* No idle timeout: the only connections are this game's own, which end when it closes its stream
+         * (online_stream_close). The game paces its keep-alive pings on its own clock, which in a rollback fight is
+         * the fixed clock (kernel.c rt_ticks: one 60 Hz frame a logic frame, set back by every load): with a slow
+         * link it falls far behind the wall clock (2026-11-11, SSBU_NET_SIM=130,1,15 at 24 fps shown: 431 logic
+         * frames, 7 s of the game's time, in 40 s), and tools/nex's 40 s without a packet closed a live connection
+         * in the middle of a fight (error 2306-0332). */
+        if (nex_srv) nex_server_set_idle_timeout(nex_srv, 0);
+        if (nex_srv) nex_powers_load(nex_srv);
+        if (net_log()) fprintf(stderr, "[online] the game server is in the game (SSBU_NEX_LOCAL)\n");
+    }
+    if (nex_srv) {
+        static u64 ticked;
+        u64 now = GetTickCount64();
+        nex_server_set_now(nex_srv, (double)now / 1000.0);
+        if (now - ticked >= 1000) {
+            ticked = now;
+            nex_server_tick(nex_srv, (double)now / 1000.0);   /* (idle connections, old rounds) */
+        }
+    }
+    nex_woke = 0;
+    return nex_srv;
+}
+static void nex_leave(void) {
+    int woke = nex_woke;
+    nex_woke = 0;
+    ReleaseSRWLockExclusive(&nex_lock);
+    if (woke) changed();
+}
+/* (hle_net.c's sendto) A datagram for the game server's addresses while it is in the game: answered here. */
+int online_nex_datagram(u32 src_ip, u16 sport, u32 dst, u16 dport, const void *data, u32 len) {
+    if ((dst & 0xFFFF) != 0x0001 && (dst & 0xFFFF) != 0xFFFE) return 0;   /* (every datagram of the game comes here: the rest at once) */
+    u32 server = online_ip();
+    if (!server || (dst != server && dst != ((server & 0xFFFF0000u) | 0xFFFE)) || !nex_local()) return 0;
+    NexServer *s = nex_enter();
+    if (s) nex_datagram(s, src_ip, sport, dport, dst == server ? NEX_HOST : NEX_NAT_SECOND, data, len);
+    nex_leave();
+    return 1;
+}
+
+/* The lobby's real address: host[:port], from SSBU_NET_RELAY or online_server.txt (net_relay.c). */
 static int lobby_address(struct sockaddr_in *out) {
-    const char *v = getenv("SSBU_NET_RELAY");
+    const char *v = net_relay_address();
     char host[256];
     if (!v || !*v) return 0;
+    u32 code_ip;
+    u16 code_port;
+    if (room_code_read(v, &code_ip, &code_port)) {   /* a room code: the address in it, never asked of DNS */
+        memset(out, 0, sizeof *out);
+        out->sin_family = AF_INET;
+        out->sin_addr.s_addr = htonl(code_ip);
+        out->sin_port = htons(code_port);
+        return 1;
+    }
     snprintf(host, sizeof host, "%s", v);
     u16 port = NET_DEFAULT_PORT;
     char *colon = strrchr(host, ':');
@@ -336,16 +499,20 @@ int online_stream_connect(i32 fd, u32 ip, u16 port, u32 my_ip, u16 my_port, int 
     u32 server = online_ip();
     if (!server || ip != server) return E_CONNREFUSED_;   /* (no other stream reaches anything) */
     if (net_unreachable() || !my_ip) return E_CONNREFUSED_;   /* (the lobby is gone: Online is too) */
+    int local = nex_local();
+    NexServer *ns = local ? nex_enter() : NULL;   /* (before stream_lock: the lock order) */
+    if (local && !ns) { nex_leave(); return E_CONNREFUSED_; }
     AcquireSRWLockExclusive(&stream_lock);
     Stream *st = stream_of(fd);
     if (st) {
         int e = st->state == S_OPEN ? E_ISCONN_ : E_ALREADY_;
         ReleaseSRWLockExclusive(&stream_lock);
+        if (local) nex_leave();
         return e;
     }
     for (int i = 0; i < STREAMS && !st; i++)
         if (!streams[i].fd) st = &streams[i];
-    if (!st) { ReleaseSRWLockExclusive(&stream_lock); return E_MFILE_; }
+    if (!st) { ReleaseSRWLockExclusive(&stream_lock); if (local) nex_leave(); return E_MFILE_; }
     memset(st, 0, sizeof *st);
     st->fd = fd;
     st->gen = ++stream_gen;
@@ -354,6 +521,24 @@ int online_stream_connect(i32 fd, u32 ip, u16 port, u32 my_ip, u16 my_port, int 
     st->vip = my_ip;
     st->vport = my_port;
     st->dport = port;
+    if (local) {   /* (connected at once, to the server in the game; as with a socket that connects quickly, a
+                      non-blocking connect still says "in progress" and polls writable) */
+        st->local = 1;
+        st->state = S_OPEN;
+        ReleaseSRWLockExclusive(&stream_lock);
+        int ok = nex_stream_open(ns, my_ip, my_port, port);
+        nex_leave();
+        if (!ok) {   /* (one the server holds already: this slot goes, the other stays) */
+            AcquireSRWLockExclusive(&stream_lock);
+            if ((st = stream_of(fd)) != NULL) st->local = 0;
+            ReleaseSRWLockExclusive(&stream_lock);
+            online_stream_close(fd);
+            return E_CONNREFUSED_;
+        }
+        if (net_log()) fprintf(stderr, "[online] stream %d to port %u: the game server in the game\n", fd, port);
+        changed();
+        return nonblock ? E_INPROGRESS_ : 0;
+    }
     ReleaseSRWLockExclusive(&stream_lock);
     HANDLE t = CreateThread(NULL, 0, stream_thread, st, 0, NULL);
     if (!t) { online_stream_close(fd); return E_CONNREFUSED_; }
@@ -376,10 +561,41 @@ i64 online_stream_send(i32 fd, const void *data, u64 len, int nonblock) {
     }
     i64 r = !st ? -E_NOTCONN_ : st->state == S_CONNECTING ? -E_AGAIN_ : st->state != S_OPEN || st->eof ? -E_PIPE_ : 0;
     SOCKET s = st && !r ? st->s : INVALID_SOCKET;
-    ReleaseSRWLockExclusive(&stream_lock);
-    if (r) return r;
+    int local = st && !r && st->local;
+    u32 vip = st ? st->vip : 0;
+    u16 vport = st ? st->vport : 0, dport = st ? st->dport : 0;
     const char *p = data;
     u64 left = len;
+    if (!r && rb_keep) {   /* (after a load: what the game sends again) */
+        while (left && st->resend < st->sent) {
+            if (st->shist && (u8)*p == st->shist[st->resend % HIST]) { p++; left--; st->resend++; rb_resent_left_out++; continue; }
+            rb_resend_differ++;
+            if (rb_resend_differ <= 5) fprintf(stderr, "[online] stream %d: after a load the game sends other bytes than before (%llu of %llu again matched): the rest goes\n",
+                                              fd, (unsigned long long)(st->resend), (unsigned long long)st->sent);
+            st->resend = st->sent;
+            if (st->local) { p = data; left = len; }   /* (the server in the game takes this call's bytes whole again - a
+                                                          WebSocket frame, whose mask differs at once: a repeat it ignores,
+                                                          not the rest of a frame it cannot read) */
+        }
+        if (left) { hist_put(&st->shist, st->sent, (const u8 *)p, left); st->sent += left; st->resend = st->sent; }
+    }
+    ReleaseSRWLockExclusive(&stream_lock);
+    if (r) return r;
+    if (!left) return (i64)len;
+    if (local) {   /* (to the game server in the game: its answers are in the stream's buffer when this returns) */
+        NexServer *ns = nex_enter();
+        int ok = ns && nex_stream_bytes(ns, vip, vport, dport, (const u8 *)p, left);
+        if (!ok && ns) nex_stream_closed(ns, vip, vport, dport);   /* (not NEX: the lobby would close it too) */
+        nex_leave();
+        if (!ok) {
+            AcquireSRWLockExclusive(&stream_lock);
+            if ((st = stream_of(fd)) != NULL) st->eof = 1;
+            ReleaseSRWLockExclusive(&stream_lock);
+            changed();
+        }
+        if (net_log() > 1) fprintf(stderr, "[online] stream %d: sent %llu bytes to the game server in the game\n", fd, (unsigned long long)len);
+        return (i64)len;
+    }
     while (left) {   /* (the host socket blocks: everything goes, in order) */
         int n = send(s, p, left > 0x10000 ? 0x10000 : (int)left, 0);
         if (n <= 0) return len - left ? (i64)(len - left) : -E_CONNRESET_;
@@ -403,7 +619,10 @@ i64 online_stream_recv(i32 fd, void *buf, u64 len, int peek, int nonblock) {
     else if (st->len) {
         u32 n = st->len < len ? st->len : (u32)len;
         memcpy(buf, st->buf, n);
-        if (!peek) { memmove(st->buf, st->buf + n, st->len - n); st->len -= n; }
+        if (!peek) {
+            if (rb_keep) { hist_put(&st->hist, st->taken, st->buf, n); st->taken += n; }
+            memmove(st->buf, st->buf + n, st->len - n); st->len -= n;
+        }
         r = n;
     } else if (st->eof) r = 0;
     else if (st->state == S_FAILED) r = -st->err;
@@ -441,12 +660,57 @@ void online_stream_close(i32 fd) {
     AcquireSRWLockExclusive(&stream_lock);
     Stream *st = stream_of(fd);
     SOCKET s = INVALID_SOCKET;
+    int local = st && st->local;
+    u32 vip = st ? st->vip : 0;
+    u16 vport = st ? st->vport : 0, dport = st ? st->dport : 0;
     if (st) {
         s = st->s;
-        free(st->buf);
+        free(st->buf); free(st->hist); free(st->shist);
         memset(st, 0, sizeof *st);   /* (its thread sees its fd gone and stops) */
     }
     ReleaseSRWLockExclusive(&stream_lock);
     if (s != INVALID_SOCKET) { shutdown(s, SD_BOTH); closesocket(s); }
+    if (local) {   /* (the server's connections from it go: the others of its gathering are told) */
+        NexServer *ns = nex_enter();
+        if (ns) nex_stream_closed(ns, vip, vport, dport);
+        nex_leave();
+    }
     if (st) changed();
 }
+
+/* (hle_net.c's net_rb_save / net_rb_load, rollback) Each stream's place in what it read and sent. */
+void online_rb_save(OnlineRb *o) {
+    AcquireSRWLockExclusive(&stream_lock);
+    rb_keep = 1;
+    for (int i = 0; i < STREAMS && i < ONLINE_RB_STREAMS; i++) {
+        o->s[i].fd = streams[i].fd; o->s[i].gen = streams[i].gen;
+        o->s[i].taken = streams[i].taken; o->s[i].sent = streams[i].sent;
+    }
+    ReleaseSRWLockExclusive(&stream_lock);
+}
+void online_rb_load(const OnlineRb *o) {
+    int any = 0;
+    AcquireSRWLockExclusive(&stream_lock);
+    for (int i = 0; i < STREAMS && i < ONLINE_RB_STREAMS; i++) {
+        Stream *st = &streams[i];
+        if (!o->s[i].fd || st->fd != o->s[i].fd || st->gen != o->s[i].gen) continue;
+        u64 back = st->taken - o->s[i].taken;
+        if (back && back <= HIST && st->hist) {   /* (read since the save: in front of what is waiting, to be read again) */
+            if (st->len + back > st->cap) {
+                u32 cap = st->cap ? st->cap : 65536;
+                while (cap < st->len + back) cap *= 2;
+                u8 *b = realloc(st->buf, cap);
+                if (!b) continue;
+                st->buf = b; st->cap = cap;
+            }
+            memmove(st->buf + back, st->buf, st->len);
+            for (u64 k = 0; k < back; k++) st->buf[k] = st->hist[(o->s[i].taken + k) % HIST];
+            st->len += (u32)back; st->taken = o->s[i].taken;
+            rb_back_bytes += (long long)back; any = 1;
+        } else if (back) fprintf(stderr, "[online] stream %d: a load %llu bytes back: more than kept, not read again\n", st->fd, (unsigned long long)back);
+        if (o->s[i].sent < st->sent && st->sent - o->s[i].sent <= HIST) st->resend = o->s[i].sent;
+    }
+    ReleaseSRWLockExclusive(&stream_lock);
+    if (any) changed();
+}
+void online_rb_counts(long long *back, long long *left_out, long long *differ) { *back = rb_back_bytes; *left_out = rb_resent_left_out; *differ = rb_resend_differ; }

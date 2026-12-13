@@ -51,6 +51,36 @@ class PickProgramTests(unittest.TestCase):
                                       record('base.nca', 'base')])
         self.assertEqual(got['name'], 'u13.nca')
 
+    def test_13_0_5_of_several_updates(self):
+        got = gamefiles.pick_program([record('u13.nca', 'update', version=2031616), record('u14.nca', 'update', version=32 << 16),
+                                      record('base.nca', 'base')])
+        self.assertEqual(got['name'], 'u13.nca')
+
+    def test_a_dump_with_13_0_5_merged_in_over_an_older_update(self):
+        merged = dict(record('merged.nca', 'base'), data_version='13.0.5')
+        got = gamefiles.pick_program([merged, record('u12.nca', 'update', version=12 << 16)])
+        self.assertEqual(got['name'], 'merged.nca')
+        # (an update that is 13.0.5, or that doesn't say, still goes first)
+        got = gamefiles.pick_program([merged, record('u13.nca', 'update', version=2031616)])
+        self.assertEqual(got['name'], 'u13.nca')
+        got = gamefiles.pick_program([merged, record('program.nca', 'update')])
+        self.assertEqual(got['name'], 'program.nca')
+        older = dict(record('base.nca', 'base'), data_version='11.0.0')
+        self.assertEqual(gamefiles.pick_program([older, record('u12.nca', 'update', version=12 << 16)])['name'], 'u12.nca')
+
+    def test_13_0_5_beside_13_0_4_whose_title_version_is_unknown(self):
+        # (F17684EE: 13.0.4 and 13.0.5 in the game folder, one package without its title version: 13.0.5 is taken)
+        u135 = dict(record('u135.nca', 'update', container='sub\\13.0.5.nsp'), display_version='13.0.5')
+        u134 = record('u134.nca', 'update', version=30 << 16)
+        self.assertEqual(gamefiles.pick_program([u134, u135, record('base.nca', 'base')])['name'], 'u135.nca')
+        u134 = dict(record('u134.nca', 'update'), display_version='13.0.4')
+        self.assertEqual(gamefiles.pick_program([u134, u135])['name'], 'u135.nca')
+        u135 = record('u135.nca', 'update', version=2031616)
+        self.assertEqual(gamefiles.pick_program([u134, u135])['name'], 'u135.nca')
+        # a 13.0.5 dump merged into the base beside an old update that only names its version
+        merged = dict(record('merged.nca', 'base'), data_version='13.0.5')
+        self.assertEqual(gamefiles.pick_program([merged, u134])['name'], 'merged.nca')
+
     def test_several_updates_without_versions(self):
         with self.assertRaises(gamefiles.Error):
             gamefiles.pick_program([record('a.nca', 'update'), record('b.nca', 'update')])
@@ -115,7 +145,7 @@ class MetadataTests(unittest.TestCase):
 
 class SummaryTests(unittest.TestCase):
     def test_lines(self):
-        contents = [record('base.nca', 'base'), record('update.nca', 'update', version=14 << 16),
+        contents = [record('base.nca', 'base'), record('update.nca', 'update', version=2031616),
                     record('dlc1.nca', 'dlc', type='data'), record('other.nca', 'base', app=OTHER)]
         contents[1]['display_version'] = '13.0.5'
         contents[2]['title_id'] = f'{APP + 0x1002:016X}'
@@ -128,6 +158,46 @@ class SummaryTests(unittest.TestCase):
         self.assertIn('1 other game here, ignored', text)
         self.assertIn('1 file could not be read', text)
         self.assertEqual(gamefiles.summary({'contents': [], 'unread': []}), ['No game files (.nca, .nsp or .xci) found here.'])
+
+
+class FolderProblemTests(unittest.TestCase):
+    RYU = 'C:\\Users\\x\\AppData\\Roaming\\Ryujinx\\bis\\user\\Contents\\registered'
+    EDEN = 'C:\\Users\\x\\AppData\\Roaming\\eden\\nand\\user\\Contents\\registered'
+
+    def test_emulator_store(self):
+        self.assertEqual(gamefiles.emulator_store(self.RYU), 'ryujinx')
+        self.assertEqual(gamefiles.emulator_store(self.EDEN + '\\'), 'yuzu')
+        self.assertEqual(gamefiles.emulator_store('C:\\Users\\x\\AppData\\Roaming\\citron\\sdmc\\Nintendo\\Contents\\registered'), 'yuzu')
+        self.assertIsNone(gamefiles.emulator_store('D:\\Games\\Smash'))
+        self.assertIsNone(gamefiles.emulator_store('C:\\Users\\x\\AppData\\Roaming\\eden\\nand\\system\\Contents\\registered'))
+
+    def test_no_game_files(self):
+        got = gamefiles.folder_problem({'folder': self.RYU, 'contents': [], 'unread': []}, None)
+        self.assertIn('there are no game files here', got)
+        self.assertIn('Ryujinx does not keep games in this folder', got)
+        got = gamefiles.folder_problem({'folder': 'D:\\Empty', 'contents': [], 'unread': []}, None)
+        self.assertNotIn('Ryujinx', got)
+        # files there but unreadable (keys): pick_program's own message stays
+        self.assertIsNone(gamefiles.folder_problem({'folder': 'D:\\X', 'contents': [], 'unread': ['a.nca: key']}, None))
+
+    def test_dlc_without_the_game(self):
+        dlc = [record('dlc1.nca', 'dlc', type='data'), record('dlc2.nca', 'dlc', type='meta')]
+        got = gamefiles.folder_problem({'folder': self.EDEN, 'contents': dlc, 'unread': []}, None)
+        self.assertIn("the game's DLC here, but not the game itself", got)
+        self.assertIn('copied next to it', got)
+
+    def test_update_without_the_game(self):
+        update = dict(record('update.nca', 'update', version=2031616), romfs='patch')
+        result = {'folder': self.EDEN, 'contents': [update], 'unread': []}
+        got = gamefiles.folder_problem(result, gamefiles.pick_program(result['contents']))
+        self.assertIn("the game's update here, but not the game itself", got)
+        base = record('base.nca', 'base', container='game.xci')
+        result = {'folder': self.EDEN, 'contents': [update, base], 'unread': []}
+        self.assertIsNone(gamefiles.folder_problem(result, gamefiles.pick_program(result['contents'])))
+
+    def test_a_usable_folder_has_no_problem(self):
+        result = {'folder': 'D:\\G', 'contents': [record('base.nca', 'base')], 'unread': []}
+        self.assertIsNone(gamefiles.folder_problem(result, result['contents'][0]))
 
 
 class FolderTests(unittest.TestCase):
@@ -165,6 +235,44 @@ class FolderTests(unittest.TestCase):
         self.assertEqual((rec['kind'], rec['romfs'], rec['content_id']), ('base', 'plain', None))
         control = types.SimpleNamespace(content_type=2, title_id=APP, size=5, plaintext=False, section=lambda fs_type: None)
         self.assertEqual(gamefiles.describe_nca(control, 'c', 'c.nca')['type'], 'control')
+
+    def test_an_nsz_is_read_in_place_without_converting(self):
+        # (the installers' check: making an .nsz plain took minutes and the window sat on "Checking...")
+        import struct as st
+        import nca as nca_mod
+        def pfs0(entries):
+            strings = b''.join(n.encode() + b'\0' for n, _ in entries)
+            strings += b'\0' * ((-(16 + 24 * len(entries) + len(strings))) % 0x20)
+            table, at, off = b'', 0, 0
+            for n, data in entries:
+                table += st.pack('<QQII', at, len(data), off, 0)
+                at += len(data); off += len(n) + 1
+            return st.pack('<4sIII', b'PFS0', len(entries), len(strings), 0) + table + strings + b''.join(d for _, d in entries)
+        opened = []
+        class FakeNca:
+            def __init__(self, path, keys, offset=0, title_keys=None):
+                opened.append(offset)
+                self.content_type, self.title_id, self.size, self.plaintext = 0, APP, 10, False
+                self.f = open(path, 'rb')
+            def section(self, fs_type):
+                return types.SimpleNamespace(enc_type=3)
+        with tempfile.TemporaryDirectory(prefix='gamefiles-nsz-') as tmp:
+            pkg = os.path.join(tmp, 'Game.nsz')
+            with open(pkg, 'wb') as f:
+                f.write(pfs0([('0123456789abcdef0123456789abcdef.ncz', b'x' * 64), ('t.tik', b'')]))
+            ncas, nsps = gamefiles.list_ncas(tmp, convert_nsz=False)
+            self.assertEqual(nsps, [(pkg, 'Game.nsz')])   # (itself: no plain copy made)
+            saved = (nca_mod.Nca, nca_mod.nsp_title_keys, gamefiles.data_arc_version)
+            nca_mod.Nca, nca_mod.nsp_title_keys = FakeNca, lambda path: {}
+            gamefiles.data_arc_version = lambda sec: self.fail('a compressed body must not be read')
+            try:
+                result = gamefiles.scan(tmp, tmp, convert_nsz=False)
+            finally:
+                nca_mod.Nca, nca_mod.nsp_title_keys, gamefiles.data_arc_version = saved
+            self.assertEqual(result['unread'], [])
+            [rec] = result['contents']
+            self.assertEqual((rec['type'], rec['name'], rec['container'], rec['data_version']),
+                             ('program', '0123456789abcdef0123456789abcdef.nca', 'Game.nsz', None))
 
 
 if __name__ == '__main__':

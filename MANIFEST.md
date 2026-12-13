@@ -1,5 +1,11 @@
 # Local project manifest
 
+> **2026-12-13: OpenSmash-Ultimate merged in.** NeoSmash now carries all of OpenSmash-Ultimate's `main` (to
+> 2026-12-11), and its shader preparation replaced NeoSmash's own: the driver-cache warming, container preparation,
+> startup shader list and their tools and runtime headers are gone from the source. The snapshot below records the
+> state before the merge, for history; the `dump/effect_profiles/` files it lists are no longer read by the game.
+> See [README.md](README.md).
+
 Updated 2026-10-21. This is a map of the source changes and local artifacts, not a
 redistributable game package or a cryptographic integrity manifest.
 
@@ -53,7 +59,6 @@ executable remains older than the experimental build. See
 | `docs/CONTAINER_PREPARATION.md` | Container preparation, loading barrier, default-on startup preparation |
 | `docs/NATIVE_DRIVER_CACHE.md` | First-use stall root cause (driver library compile) and the native warm-up |
 | `README-UPSTREAM.md` | Preserved upstream Windows README, before local rewrite |
-| `README-LINUX.md` | Linux scope and links; not validated by this Windows effort |
 | `README-LINUX-UPSTREAM.md` | Preserved original Linux instructions |
 | `docs/PLAYING.md` | Controls, utilities, shader preparation and file locations |
 | `docs/BUILDING.md`, `docs/TECHNICAL.md`, `NOTICE.md` | Build/runtime background and notices |
@@ -65,38 +70,19 @@ Some are untracked. Include them when transferring source work; do not rely on
 
 | Path | Responsibility |
 | --- | --- |
-| `runtime/gpu_d3d11.c` | Prewarm objects, uploads, state caching, compute residency and timing |
+| `runtime/gpu_d3d11.c` | OpenSmash-Ultimate's Direct3D 11 renderer and shader prewarm (NeoSmash's own preparation was replaced in the merge) |
 | `runtime/gpu_display.c` | Display/clock pacing, including 180 Hz divisor |
-| `runtime/hle_hid.c` | Optional first-input-poll-relative clock for diagnostic scripts |
-| `runtime/gpu_shader_cache.h` | Strict candidate validation; cache version 10 |
-| `runtime/gpu_prewarm_manifest.h` | Canonical safe shader basenames |
-| `runtime/gpu_prewarm_driver.h` | Shared preparation limits and driver-worker heuristic |
-| `runtime/gpu_prewarm_compute.h` | Zero-work indirect compute preparation |
-| `runtime/gpu_container_prep.h` | Container preparation (data.arc reads -> background shader jobs) and the loading barrier |
-| `runtime/gpu_native_warm.h` | `ssbu.exe --native-warm`: windowless driver-cache warming, no game boot |
-| `runtime/gpu_state_cache.h` | Exact descriptor caches |
-| `runtime/gpu_upload_snapshot.h` | Bounded exact-byte composed-upload snapshots |
-| `runtime/gpu_compute_policy.h` | Conservative compute ownership and safe readback fallback policy |
-| `tools/shader_aot.py`, `tools/shaderaot.c` | Archive inventory and exact-key compilation |
-| `tools/prepare_effects.py` | Full/local/recent-fighter profiles; every-byte discovery, bounded recent-module selection and compilation diagnostics |
-| `tools/prepare_startup_shaders.py` | Publishes observed-only history, validates predictions separately, then merges active startup selection without promoting unused timestamps |
-| `tools/audit_shader_archive.py`, `tools/check_shader_manifest.py` | Exhaustive archive audit and GPU-free bytecode reflection |
-| `tools/effects-dxvk.conf` | Local DXVK profile |
+| `runtime/hle_hid.c` | `SSBU_INPUT_RELATIVE`: scripted input timed from the first input poll (`tools/netmatch.py`) |
+| `runtime/host.c` | Module loads merge new entries into the sorted function table instead of re-sorting it; load timings in the log |
 | `tools/nsz.py` | `.nsz` to `.nsp`, every NCA checked against its name |
-| `tools/container_index.py` | Index of which shaders each data.arc container holds (`dump/effect_profiles/containers/`) |
-| `tools/warm_native_cache.py` | Batched, resumable GPU driver cache warming for `build/ssbu.exe` |
-| `tools/play_setup.bat` | Shared pre-launch step of every play launcher |
-| `tools/find_python.bat` | Prefer installed local virtual environment |
+| `tools/find_python.bat` | Prefer the local virtual environment (`.venv`), then OpenSmash's `deps\venv` |
 | `tools/Unlock-All-Fighters.ps1`, `tools/unlock_all.py` | Validated version/save layouts |
-| `Prepare Shaders.bat`, `Unlock All Fighters.bat` | Fixed utility dispatch and exit status |
-| `Play SSBU Offline.bat`, `Play SSBU.bat`, `Host`/`Join SSBU Netplay.bat` | Play launchers; call `tools/play_setup.bat`, no `--status` dumps |
-| `tests/test_shader*.py`, `tests/test_shader_aot_sets.c` | Discovery, exact sets, worker partitioning/progress |
-| `tests/test_effect_profile.py`, `tests/test_startup_shaders.py` | Bounded recent-fighter selection, manifest/wait policy, observed-history and unplayed-timestamp preservation |
-| `tests/test_gpu_state_cache.*`, `tests/test_gpu_upload_snapshot.py` | Cache/snapshot invariants |
-| `tests/test_gpu_prewarm_compute.c`, `tests/test_unlock.py` | Compute preparation and save safety |
+| `Prepare Shaders.bat`, `Unlock All Fighters.bat` | Run `tools/shader_aot.py` / the unlock tool for the chosen game version |
+| `Play SSBU Offline.bat`, `Play SSBU.bat`, `Host`/`Join`/`Play SSBU Steam.bat`, `tools/pick_version.bat` | NeoSmash's play launchers (game version picker); `launchers/` holds OpenSmash-Ultimate's |
+| `tools/steam_bridge.c`, `tools/steam_setup.py`, `tools/ssbu_relay.py` | Steam netplay bridge (Spacewar), its setup, and the lobby server the shared Steam lobby runs (OpenSmash-Ultimate moved its own lobby to another repository) |
+| `tools/netmatch.py` | Two-player match test |
+| `tests/test_unlock.py` | Save safety |
 | `tests/test_nsz.py` | NSZ conversion, stream and block modes, wrong rebuild refused |
-| `tests/test_container_index.py` | Container index format and program-to-name mapping |
-| `tests/test_native_warm.py` | Warm list order, resume, failure skip, DXVK-change restart |
 
 ## Local generated/runtime files
 
